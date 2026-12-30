@@ -1,0 +1,61 @@
+namespace bloodgraph
+
+test "algo: report_markdown renders every section" {
+    let g = al_t_repo()
+    let m = compute_metrics(g, 9)
+    let files = al_member_set(g, file_nodes(g))
+    let md = report_markdown(g, "demo", m, al_cycles_in(g, DEP_EDGES, files))
+    assert md.starts_with("# Architecture report: demo\n")
+    assert md.contains("| Source files | 5 |")
+    assert md.contains("| Max dependency depth | 3 |")
+    assert md.contains("1. 2 files: `src/a.ts -> src/b.ts -> src/a.ts`")
+    assert md.contains("## Most depended-on files\n\n| File | Importing files |\n|---|---:|\n| lib/c.ts | 2 |")
+    assert md.contains("## Most coupled files\n\n| File | Fan-in + fan-out |\n|---|---:|\n| src/a.ts | 4 |")
+    assert md.contains("| lib | 2 | 0 | 3 |")
+    assert md.contains("| lib/d.ts | ./missing | 3 |")
+    assert md.contains("| react | 2 |")
+}
+
+test "algo: report_markdown on an empty graph says none" {
+    let g = Graph.new()
+    let md = report_markdown(g, "empty", compute_metrics(g, 0), [])
+    assert md.contains("## Cycles\n\nNone.")
+    assert md.contains("## Unresolved imports\n\nNone.")
+    assert md.contains("## External packages\n\nNone.")
+}
+
+test "algo: report_impact includes the disclaimer, lists and paths" {
+    let g = al_t_repo()
+    let imp = analyze_impact(g, ["lib/d.ts", "deleted.ts"])
+    let md = report_impact(g, imp, "Impact of PR 7")
+    assert md.starts_with("# Impact of PR 7\n")
+    assert md.contains("Potential static dependency impact — not guaranteed runtime breakage.")
+    assert md.contains("## Changed files (1)\n\n- lib/d.ts\n")
+    assert md.contains("- deleted.ts\n")
+    assert md.contains("## Directly affected (2)\n\n- src/b.ts (via `lib/d.ts -> src/b.ts`)\n- lib/c.ts (via `lib/d.ts -> lib/c.ts`)\n")
+    assert md.contains("- index.ts (via `lib/d.ts -> src/b.ts -> src/a.ts -> index.ts`)")
+}
+
+test "algo: impact_json and metrics_json encode paths" {
+    let g = al_t_repo()
+    let imp = analyze_impact(g, ["src/b.ts", "x.ts"])
+    let j = impact_json(g, imp)
+    assert j.contains("\"changed\":[\"src/b.ts\"]")
+    assert j.contains("\"missing\":[\"x.ts\"]")
+    assert j.contains("\"direct\":[\"src/a.ts\"]")
+    assert j.contains("\"transitive\":[\"index.ts\"]")
+    assert j.contains("{\"target\":\"index.ts\",\"path\":[\"src/b.ts\",\"src/a.ts\",\"index.ts\"]}")
+    assert j.contains("\"note\":\"Potential static dependency impact")
+    let mj = metrics_json(compute_metrics(g, 9), g)
+    assert mj.contains("\"source_files\":5")
+    assert mj.contains("\"most_depended\":[{\"path\":\"lib/c.ts\",\"value\":2}")
+    assert mj.contains("{\"dir\":\"src\",\"files\":2,\"out_deps\":3,\"in_deps\":1}")
+    let back = std.json.Cursor.new(std.bytes.of_str(mj).view_of()).field("max_depth")?.as_u64()?
+    assert back == 3
+}
+
+test "algo: review report_markdown with a cycle that has no concrete path" {
+    let g = al_t_repo()
+    let md = report_markdown(g, "demo", compute_metrics(g, 9), [[3u64, 4]])
+    assert !md.contains("``")
+}

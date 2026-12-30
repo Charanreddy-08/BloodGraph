@@ -1,0 +1,41 @@
+{
+  "name": "bloodgraph",
+  "displayName": "BloodGraph",
+  "description": "See your code. Understand its connections. Dependencies, dependents, impact, cycles and architecture rules from the local BloodGraph CLI.",
+  "version": "0.1.0",
+  "publisher": "bloodgraph",
+  "license": "MIT",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Visualization", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "scripts": { "test": "node --test" },
+  "contributes": {
+    "commands": [
+      { "command": "bloodgraph.index", "title": "Index Repository", "category": "BloodGraph" },
+      { "command": "bloodgraph.dependencies", "title": "Show Dependencies of Current File", "category": "BloodGraph" },
+      { "command": "bloodgraph.dependents", "title": "Show Dependents of Current File", "category": "BloodGraph" },
+      { "command": "bloodgraph.impact", "title": "Show Potential Impact of Current File", "category": "BloodGraph" },
+      { "command": "bloodgraph.cycles", "title": "Find Circular Dependencies", "category": "BloodGraph" },
+      { "command": "bloodgraph.validate", "title": "Validate Architecture Rules", "category": "BloodGraph" },
+      { "command": "bloodgraph.graph", "title": "Show File Neighbourhood Graph", "category": "BloodGraph" },
+      { "command": "bloodgraph.explore", "title": "Explore Repository Graph", "category": "BloodGraph" }
+    ],
+    "configuration": {
+      "title": "BloodGraph",
+      "properties": {
+        "bloodgraph.command": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["bloodgraph"],
+          "description": "Command (and leading arguments) that runs the BloodGraph CLI, e.g. [\"bloodgraph\"] or [\"wsl\", \"-d\", \"Ubuntu\", \"--exec\", \"/home/me/bin/bloodgraph\"]."
+        },
+        "bloodgraph.wslPaths": {
+          "type": "boolean",
+          "default": false,
+          "description": "Translate Windows repository paths to /mnt/<drive>/... before passing them to the CLI (use when the CLI runs inside WSL)."
+        }
+      }
+    }
+  }
+}

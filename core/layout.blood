@@ -1,0 +1,811 @@
+/// Automatic graph layout for the desktop canvas: layered (Sugiyama-style), force-directed
+/// (Fruchterman-Reingold) and grouped. Pure math over an index graph: node `i` has size
+/// `sizes[i]`, edges name node indices. No randomness: identical inputs give identical outputs.
+///
+/// Input hygiene shared by all layouts: sizes and gaps that are negative, NaN or infinite count
+/// as 0 and are clamped to 1e6; edges with an out-of-range endpoint, self-loops and duplicates are
+/// ignored; `iterations` is capped at 10000. Node rects never overlap (strictly, see
+/// `rects_overlap`, also with zero gaps, where boxes may touch), measured with the clamped sizes:
+/// a box wider or taller than 1e6 is laid out as if it were 1e6.
+namespace bloodgraph
+
+/// Which automatic layout `layout` runs.
+@derive(Copy, Eq, Show)
+pub enum LayoutKind { Layered, Force, Grouped }
+
+/// Width and height of one node box.
+@derive(Copy, Eq, Show)
+pub struct LSize { pub w: f32, pub h: f32 }
+
+/// A directed edge between node indices: `from` depends on `to`, so layered layout draws `to`
+/// below `from`.
+@derive(Copy, Eq, Show)
+pub struct LEdge { pub from: u64, pub to: u64 }
+
+/// Top-left corner of a node box.
+@derive(Copy, Eq, Show)
+pub struct LPos { pub x: f32, pub y: f32 }
+
+/// Axis-aligned rectangle given by its top-left corner and size.
+@derive(Copy, Eq, Show)
+pub struct LRect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The graph to lay out. `groups[i]` is the group index of node `i`; only `Grouped` reads it.
+/// An empty `groups` puts every node in group 0, a missing entry means group 0, and ids of
+/// 65536 or more are treated as group 0.
+@derive(Eq, Show)
+pub struct LayoutInput { pub sizes: Vec<LSize>, pub edges: Vec<LEdge> = [], pub groups: Vec<u64> = [] }
+
+/// Spacing and effort. `h_gap` separates nodes in a layer (and components, groups),
+/// `v_gap` separates layers (and group rows), `iterations` drives the force simulation.
+@derive(Copy, Eq, Show)
+pub struct LayoutOptions { pub h_gap: f32 = 40.0, pub v_gap: f32 = 80.0, pub iterations: u64 = 200 }
+
+/// Node positions (`pos[i]` for node `i`), group boxes (`group_rects[g]` for group `g`, only
+/// filled by `Grouped`) and the overall bounds. Positions are normalized so the smallest x and y
+/// are 0; `width`/`height` reach the far edges of all boxes.
+@derive(Eq, Show)
+pub struct LayoutResult { pub pos: Vec<LPos>, pub group_rects: Vec<LRect>, pub width: f32, pub height: f32 }
+
+const LY_MAX_DIM: f32 = 1000000.0
+const LY_MAX_ITERATIONS: u64 = 10000
+const LY_MAX_GROUPS: u64 = 65536
+const LY_SWEEPS: u64 = 8
+const LY_PULL_PASSES: u64 = 6
+const LY_GRID_MIN: u64 = 300
+const LY_GROUP_PAD: f32 = 24.0
+const LY_GROUP_TITLE: f32 = 28.0
+const LY_ORIGIN: LPos = LPos { x: 0.0, y: 0.0 }
+
+/// Runs the layout selected by `kind`.
+pub fn layout(input: LayoutInput, kind: LayoutKind, opts: LayoutOptions) -> LayoutResult {
+    match kind {
+        .Layered => layout_layered(input, opts),
+        .Force => layout_force(input, opts),
+        .Grouped => layout_grouped(input, opts),
+    }
+}
+
+/// True when the interiors of `a` and `b` intersect. Rects that only touch along an edge do not
+/// overlap; a zero-size rect strictly inside another does.
+pub fn rects_overlap(a: LRect, b: LRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Sugiyama-style layered layout for dependency graphs. Cycles are broken by a DFS from nodes in
+/// index order that reverses back edges; layers come from longest-path layering (nodes nothing
+/// depends on sit in layer 0 at the top); edges spanning several layers get zero-width dummy
+/// nodes; crossings are reduced with 8 alternating barycenter sweeps (the best order seen is
+/// kept); x coordinates are packed left-to-right and then pulled toward neighbour barycenters
+/// without overlapping. Layers are separated by `v_gap` plus the tallest node of the layer.
+/// Disconnected components sit side by side ordered by their smallest node index.
+pub fn layout_layered(input: LayoutInput, opts: LayoutOptions) -> LayoutResult {
+    let sizes = ly_sizes(input.sizes)
+    let r = ly_layered_core(sizes, input.edges, ly_opts(opts), LY_ORIGIN)
+    ly_finish(r.pos, sizes)
+}
+
+/// Force-directed layout for exploration (Fruchterman-Reingold). Starts from the layered result
+/// (no randomness), runs `iterations` steps with a linear cooling schedule, then removes overlaps
+/// by pushing conflicting nodes down. Edges attract regardless of direction. Up to 300 nodes
+/// repulsion is all-pairs; beyond that it uses uniform grid binning with a cutoff of at least
+/// two ideal edge lengths, so far-apart nodes stop repelling each other.
+pub fn layout_force(input: LayoutInput, opts: LayoutOptions) -> LayoutResult {
+    let o = ly_opts(opts)
+    let sizes = ly_sizes(input.sizes)
+    let n = sizes.len()
+    if n == 0 {
+        return ly_finish([], sizes)
+    }
+    let start = ly_layered_core(sizes, input.edges, o, LY_ORIGIN).pos
+    let cx: Vec<f32> = [start[i].x + sizes[i].w * 0.5 for i in 0..n]
+    let cy: Vec<f32> = [start[i].y + sizes[i].h * 0.5 for i in 0..n]
+    let keys = ly_edge_keys(n, input.edges)
+    let total: f32 = 0.0
+    for s in sizes {
+        total += (s.w + s.h) * 0.5
+    }
+    let k = std.f32.max(total / n.to_f32() + o.h_gap, 1.0)
+    let span = ly_bounds(start, sizes)
+    let t0 = std.f32.max(span.w, span.h) * 0.1 + k
+    let dx: Vec<f32> = Vec.filled(n, 0.0)
+    let dy: Vec<f32> = Vec.filled(n, 0.0)
+    for it in 0..o.iterations {
+        let t = t0 * (1.0 - it.to_f32() / o.iterations.to_f32())
+        for i in 0..n {
+            dx[i] = 0.0
+            dy[i] = 0.0
+        }
+        if n <= LY_GRID_MIN {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    ly_repel(i, j, cx, cy, k, std.f32.INFINITY, mut dx, mut dy)
+                }
+            }
+        } else {
+            ly_repel_grid(cx, cy, k, mut dx, mut dy)
+        }
+        for key in keys {
+            let u = key / n
+            let v = key % n
+            let ex = cx[u] - cx[v]
+            let ey = cy[u] - cy[v]
+            let d = std.f32.max(std.f32.sqrt(ex * ex + ey * ey), 0.01)
+            let f = d / k
+            dx[u] -= ex * f
+            dy[u] -= ey * f
+            dx[v] += ex * f
+            dy[v] += ey * f
+        }
+        for i in 0..n {
+            let len = std.f32.sqrt(dx[i] * dx[i] + dy[i] * dy[i])
+            if len > 0.0 && std.f32.is_finite(len) {
+                let s = std.f32.min(len, t) / len
+                cx[i] += dx[i] * s
+                cy[i] += dy[i] * s
+            }
+        }
+    }
+    let pos: Vec<LPos> = [LPos { x: cx[i] - sizes[i].w * 0.5, y: cy[i] - sizes[i].h * 0.5 } for i in 0..n]
+    // Normalizing afterwards subtracts the min corner and rounds; keep the gap a few ulps of the
+    // largest reachable coordinate so that rounding can never turn a gap into an overlap.
+    let b = ly_bounds(pos, sizes)
+    let gap = std.f32.min(o.h_gap, o.v_gap) * 0.25
+    let reach = std.f32.abs(b.x) + std.f32.abs(b.y) + b.w + b.h + total * 2.0 + n.to_f32() * gap
+    gap = std.f32.max(gap, reach * 8.0 * std.f32.EPSILON)
+    ly_finish(ly_remove_overlaps(pos, sizes, gap), sizes)
+}
+
+/// Grouped layout: each group's members get a layered layout of the edges inside the group, then
+/// group boxes (24 padding, a 28-high title band on top for a label) are shelf-packed in group
+/// index order into rows aiming at a 16:10 aspect. `group_rects[g]` is the box of group `g` for
+/// every `g` up to the largest id used; empty groups get an empty box. Each non-empty group is laid
+/// out twice (once to size its box, once at its final origin), so this costs about two layered
+/// passes. The group rects are
+/// normalized to start at 0, so nodes start at the padding. Cross-group edges are ignored for
+/// placement (the canvas still draws them).
+pub fn layout_grouped(input: LayoutInput, opts: LayoutOptions) -> LayoutResult {
+    let o = ly_opts(opts)
+    let sizes = ly_sizes(input.sizes)
+    let n = sizes.len()
+    if n == 0 {
+        return ly_finish([], sizes)
+    }
+    let grp: Vec<u64> = [ly_group_of(input.groups, i) for i in 0..n]
+    let ng: u64 = 0
+    for g in grp {
+        ng = std.num.max(ng, g + 1)
+    }
+    let local: Vec<u64> = Vec.filled(n, 0u64)
+    let members: Vec<Vec<u64>> = Vec.filled(ng, [])
+    for i in 0..n {
+        local[i] = members[grp[i]].len()
+        members[grp[i]].push(i)
+    }
+    let gedges: Vec<Vec<LEdge>> = Vec.filled(ng, [])
+    for e in input.edges {
+        if e.from < n && e.to < n && grp[e.from] == grp[e.to] {
+            gedges[grp[e.from]].push(LEdge { from: local[e.from], to: local[e.to] })
+        }
+    }
+    let subsizes: Vec<Vec<LSize>> = [[sizes[i] for i in members[g]] for g in 0..ng]
+    let bw: Vec<f32> = []
+    let bh: Vec<f32> = []
+    let area: f32 = 0.0
+    let widest: f32 = 0.0
+    for g in 0..ng {
+        // Empty groups skip the layered pass: sparse ids would otherwise cost a pass per id.
+        let r = if members[g].is_empty() { ly_finish([], []) } else { ly_finish(ly_layered_core(subsizes[g], gedges[g], o, LY_ORIGIN).pos, subsizes[g]) }
+        let w = r.width + 2.0 * LY_GROUP_PAD
+        let h = r.height + LY_GROUP_TITLE + 2.0 * LY_GROUP_PAD
+        area += (w + o.h_gap) * (h + o.v_gap)
+        widest = std.f32.max(widest, w)
+        bw.push(w)
+        bh.push(h)
+    }
+    let target = std.f32.max(std.f32.sqrt(area * 1.6), widest)
+    let rects: Vec<LRect> = []
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let row_h: f32 = 0.0
+    let in_row: u64 = 0
+    for g in 0..ng {
+        if in_row > 0 && x + bw[g] > target {
+            x = 0.0
+            y += row_h + o.v_gap
+            row_h = 0.0
+            in_row = 0
+        }
+        rects.push(LRect { x, y, w: bw[g], h: bh[g] })
+        x += bw[g] + o.h_gap
+        row_h = std.f32.max(row_h, bh[g])
+        in_row += 1
+    }
+    let pos: Vec<LPos> = Vec.filled(n, LPos { x: 0.0, y: 0.0 })
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    for g in 0..ng {
+        let r = rects[g]
+        if !members[g].is_empty() {
+            // Lay out again directly at the final origin: adding the offset afterwards could round
+            // boxes that touch (zero gaps) into a sliver of overlap.
+            let origin = LPos { x: r.x + LY_GROUP_PAD, y: r.y + LY_GROUP_TITLE + LY_GROUP_PAD }
+            let inner = ly_layered_core(subsizes[g], gedges[g], o, origin).pos
+            for li in 0..members[g].len() {
+                pos[members[g][li]] = inner[li]
+            }
+        }
+        width = std.f32.max(width, r.x + r.w)
+        height = std.f32.max(height, r.y + r.h)
+    }
+    LayoutResult { pos, group_rects: rects, width, height }
+}
+
+// ---------- shared helpers ----------
+
+priv fn ly_dim(x: f32) -> f32 {
+    if std.f32.is_finite(x) && x > 0.0 { std.f32.min(x, LY_MAX_DIM) } else { 0.0 }
+}
+
+priv fn ly_sizes(sizes: Vec<LSize>) -> Vec<LSize> {
+    [LSize { w: ly_dim(s.w), h: ly_dim(s.h) } for s in sizes]
+}
+
+priv fn ly_opts(o: LayoutOptions) -> LayoutOptions {
+    LayoutOptions { h_gap: ly_dim(o.h_gap), v_gap: ly_dim(o.v_gap), iterations: std.num.min(o.iterations, LY_MAX_ITERATIONS) }
+}
+
+priv fn ly_group_of(groups: Vec<u64>, i: u64) -> u64 {
+    if i < groups.len() && groups[i] < LY_MAX_GROUPS { groups[i] } else { 0 }
+}
+
+priv fn ly_cmp_f32(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Bounding box of all node boxes (zero rect when empty).
+priv fn ly_bounds(pos: Vec<LPos>, sizes: Vec<LSize>) -> LRect {
+    if pos.is_empty() {
+        return LRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let lx = std.f32.INFINITY
+    let ly = std.f32.INFINITY
+    let hx = std.f32.NEG_INFINITY
+    let hy = std.f32.NEG_INFINITY
+    for i in 0..pos.len() {
+        lx = std.f32.min(lx, pos[i].x)
+        ly = std.f32.min(ly, pos[i].y)
+        hx = std.f32.max(hx, pos[i].x + sizes[i].w)
+        hy = std.f32.max(hy, pos[i].y + sizes[i].h)
+    }
+    LRect { x: lx, y: ly, w: hx - lx, h: hy - ly }
+}
+
+/// Shifts positions so the minimum x and y are 0 and reports the bounds.
+priv fn ly_finish(pos: Vec<LPos>, sizes: Vec<LSize>) -> LayoutResult {
+    let b = ly_bounds(pos, sizes)
+    LayoutResult { pos: [LPos { x: p.x - b.x, y: p.y - b.y } for p in pos], group_rects: [], width: b.w, height: b.h }
+}
+
+/// Valid, distinct, non-self-loop edges encoded as sorted `from * n + to` keys.
+priv fn ly_edge_keys(n: u64, edges: Vec<LEdge>) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for e in edges {
+        if e.from < n && e.to < n && e.from != e.to {
+            keys.push(e.from * n + e.to)
+        }
+    }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+// ---------- layered ----------
+
+priv struct LyLayered { pos: Vec<LPos>, crossings_before: u64, crossings_after: u64 }
+
+/// Reverses the back edges found by a DFS from nodes in index order (children in ascending
+/// order). Returns sorted, distinct DAG edge keys.
+priv fn ly_acyclic(n: u64, keys: Vec<u64>) -> Vec<u64> {
+    let out: Vec<Vec<u64>> = Vec.filled(n, [])
+    for k in keys {
+        out[k / n].push(k % n)
+    }
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let stack: Vec<u64> = []
+    let next: Vec<u64> = []
+    let dag: Vec<u64> = []
+    for s in 0..n {
+        if state[s] == 0 {
+            state[s] = 1
+            stack.push(s)
+            next.push(0)
+        }
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let u = stack[top]
+            let i = next[top]
+            if i < out[u].len() {
+                next[top] = i + 1
+                let v = out[u][i]
+                if state[v] == 1 {
+                    dag.push(v * n + u)
+                } else {
+                    dag.push(u * n + v)
+                    if state[v] == 0 {
+                        state[v] = 1
+                        stack.push(v)
+                        next.push(0)
+                    }
+                }
+            } else {
+                state[u] = 2
+                stack.truncate(top)
+                next.truncate(top)
+            }
+        }
+    }
+    dag.sort()
+    dag.dedup()
+    dag
+}
+
+/// Longest-path layering: nodes without incoming DAG edges are layer 0, every edge goes down at
+/// least one layer.
+priv fn ly_layers(n: u64, dag: Vec<u64>) -> Vec<u64> {
+    let out: Vec<Vec<u64>> = Vec.filled(n, [])
+    let indeg: Vec<u64> = Vec.filled(n, 0u64)
+    for k in dag {
+        out[k / n].push(k % n)
+        indeg[k % n] += 1
+    }
+    let layer: Vec<u64> = Vec.filled(n, 0u64)
+    let queue: Vec<u64> = []
+    for v in 0..n {
+        if indeg[v] == 0 {
+            queue.push(v)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        for v in out[u] {
+            layer[v] = std.num.max(layer[v], layer[u] + 1)
+            indeg[v] -= 1
+            if indeg[v] == 0 {
+                queue.push(v)
+            }
+        }
+    }
+    layer
+}
+
+priv fn ly_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    loop (v: u64 = x) {
+        let p = parent[v]
+        if p == v {
+            break v
+        }
+        let gp = parent[p]
+        parent[v] = gp
+        continue(gp)
+    }
+}
+
+/// Connected component id per node (edges undirected), numbered by smallest member index.
+priv fn ly_components(n: u64, dag: Vec<u64>) -> Vec<u64> {
+    let parent: Vec<u64> = [v for v in 0..n]
+    for k in dag {
+        let a = ly_find(mut parent, k / n)
+        let b = ly_find(mut parent, k % n)
+        if a != b {
+            parent[std.num.max(a, b)] = std.num.min(a, b)
+        }
+    }
+    let id: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let comp: Vec<u64> = Vec.filled(n, 0u64)
+    let count: u64 = 0
+    for v in 0..n {
+        let r = ly_find(mut parent, v)
+        if id[r] == std.u64.MAX {
+            id[r] = count
+            count += 1
+        }
+        comp[v] = id[r]
+    }
+    comp
+}
+
+/// Number of edge crossings between consecutive layers (virtual edges only join neighbours).
+priv fn ly_crossings(order: Vec<Vec<u64>>, succ: Vec<Vec<u64>>, pos: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for l in 1..order.len() {
+        let m = order[l].len()
+        let keys: Vec<u64> = []
+        for u in order[l - 1] {
+            for v in succ[u] {
+                keys.push(pos[u] * m + pos[v])
+            }
+        }
+        keys.sort()
+        let tree: Vec<u64> = Vec.filled(m + 1, 0u64)
+        let seen: u64 = 0
+        for k in keys {
+            let p = k % m + 1
+            total += seen - ly_fen_sum(tree, p)
+            ly_fen_add(mut tree, p)
+            seen += 1
+        }
+    }
+    total
+}
+
+priv fn ly_low_bit(j: u64) -> u64 {
+    j & (std.u64.MAX - j + 1)
+}
+
+priv fn ly_fen_add(mut tree: Vec<u64>, i: u64) {
+    let j = i
+    while j < tree.len() {
+        tree[j] += 1
+        j += ly_low_bit(j)
+    }
+}
+
+priv fn ly_fen_sum(tree: Vec<u64>, i: u64) -> u64 {
+    let s: u64 = 0
+    let j = i
+    while j > 0 {
+        s += tree[j]
+        j -= ly_low_bit(j)
+    }
+    s
+}
+
+priv fn ly_set_pos(order: Vec<Vec<u64>>, mut pos: Vec<u64>) {
+    for nodes in order {
+        for i in 0..nodes.len() {
+            pos[nodes[i]] = i
+        }
+    }
+}
+
+/// Reorders one layer by the barycenter of its neighbours in the fixed layer (`nbrs`). Ties and
+/// nodes without neighbours keep their current relative position; components never interleave.
+priv fn ly_sort_layer(mut nodes: Vec<u64>, nbrs: Vec<Vec<u64>>, comp: Vec<u64>, mut pos: Vec<u64>, mut key: Vec<f32>) {
+    for v in nodes {
+        let ns = nbrs[v]
+        if ns.is_empty() {
+            key[v] = pos[v].to_f32()
+        } else {
+            let s: f32 = 0.0
+            for u in ns {
+                s += pos[u].to_f32()
+            }
+            key[v] = s / ns.len().to_f32()
+        }
+    }
+    nodes.sort_by { a, b =>
+        match comp[a].cmp(comp[b]) {
+            .Equal => match ly_cmp_f32(key[a], key[b]) {
+                .Equal => pos[a].cmp(pos[b]),
+                o => o,
+            },
+            o => o,
+        }
+    }
+    for i in 0..nodes.len() {
+        pos[nodes[i]] = i
+    }
+}
+
+/// Packs each layer left-to-right, then pulls nodes toward the barycenter of their neighbours in
+/// alternating down/up passes. Each pass averages a left-to-right and a right-to-left placement
+/// that both keep `gap` between neighbours, so the average keeps it too.
+priv fn ly_assign_x(layers: Vec<Vec<u64>>, w: Vec<f32>, pred: Vec<Vec<u64>>, succ: Vec<Vec<u64>>, gap: f32, mut x: Vec<f32>) {
+    for nodes in layers {
+        let cur: f32 = 0.0
+        for v in nodes {
+            x[v] = cur
+            cur += w[v] + gap
+        }
+    }
+    let nl = layers.len()
+    for p in 0..LY_PULL_PASSES {
+        for i in 1..nl {
+            if p % 2 == 0 {
+                ly_pull_layer(layers[i], pred, w, gap, mut x)
+            } else {
+                ly_pull_layer(layers[nl - 1 - i], succ, w, gap, mut x)
+            }
+        }
+    }
+}
+
+priv fn ly_pull_layer(nodes: Vec<u64>, nbrs: Vec<Vec<u64>>, w: Vec<f32>, gap: f32, mut x: Vec<f32>) {
+    let m = nodes.len()
+    if m == 0 {
+        return
+    }
+    let want: Vec<f32> = []
+    for v in nodes {
+        let ns = nbrs[v]
+        if ns.is_empty() {
+            want.push(x[v])
+        } else {
+            let s: f32 = 0.0
+            for u in ns {
+                s += x[u] + w[u] * 0.5
+            }
+            want.push(s / ns.len().to_f32() - w[v] * 0.5)
+        }
+    }
+    let left: Vec<f32> = want.clone()
+    for i in 1..m {
+        left[i] = std.f32.max(want[i], left[i - 1] + w[nodes[i - 1]] + gap)
+    }
+    let right: Vec<f32> = want.clone()
+    for j in 1..m {
+        let i = m - 1 - j
+        right[i] = std.f32.min(want[i], right[i + 1] - gap - w[nodes[i]])
+    }
+    for i in 0..m {
+        let v = nodes[i]
+        let mid = (left[i] + right[i]) * 0.5
+        // Guard against f32 rounding in the average: never closer than `gap` to the left node.
+        x[v] = if i == 0 { mid } else { std.f32.max(mid, x[nodes[i - 1]] + w[nodes[i - 1]] + gap) }
+    }
+}
+
+/// The layered pipeline. Returns positions whose leftmost and topmost real boxes sit exactly at
+/// `origin`, and the crossing counts of the initial order and of the order finally used.
+priv fn ly_layered_core(sizes: Vec<LSize>, edges: Vec<LEdge>, o: LayoutOptions, origin: LPos) -> LyLayered {
+    let n = sizes.len()
+    if n == 0 {
+        return LyLayered { pos: [], crossings_before: 0, crossings_after: 0 }
+    }
+    let dag = ly_acyclic(n, ly_edge_keys(n, edges))
+    let layer = ly_layers(n, dag)
+    let comp = ly_components(n, dag)
+
+    // Virtual graph: real nodes 0..n, then zero-width dummies so every edge spans one layer.
+    let vlayer = layer.clone()
+    let vcomp = comp.clone()
+    let vw: Vec<f32> = [s.w for s in sizes]
+    let succ: Vec<Vec<u64>> = Vec.filled(n, [])
+    let pred: Vec<Vec<u64>> = Vec.filled(n, [])
+    for k in dag {
+        let u = k / n
+        let v = k % n
+        let prev = u
+        for l in (layer[u] + 1)..layer[v] {
+            let d = vlayer.len()
+            vlayer.push(l)
+            vcomp.push(comp[u])
+            vw.push(0.0)
+            succ.push([])
+            pred.push([prev])
+            succ[prev].push(d)
+            prev = d
+        }
+        succ[prev].push(v)
+        pred[v].push(prev)
+    }
+    let nv = vlayer.len()
+    let nl: u64 = 0
+    for l in layer {
+        nl = std.num.max(nl, l + 1)
+    }
+
+    // Crossing reduction.
+    let order: Vec<Vec<u64>> = Vec.filled(nl, [])
+    for v in 0..nv {
+        order[vlayer[v]].push(v)
+    }
+    for l in 0..nl {
+        order[l].sort_by { a, b => vcomp[a].cmp(vcomp[b]) }
+    }
+    let pos: Vec<u64> = Vec.filled(nv, 0u64)
+    ly_set_pos(order, mut pos)
+    let before = ly_crossings(order, succ, pos)
+    let best = order.clone()
+    let best_c = before
+    let key: Vec<f32> = Vec.filled(nv, 0.0)
+    for s in 0..LY_SWEEPS {
+        if best_c == 0 {
+            break
+        }
+        for i in 1..nl {
+            if s % 2 == 0 {
+                ly_sort_layer(mut order[i], pred, vcomp, mut pos, mut key)
+            } else {
+                ly_sort_layer(mut order[nl - 1 - i], succ, vcomp, mut pos, mut key)
+            }
+        }
+        let c = ly_crossings(order, succ, pos)
+        if c < best_c {
+            best_c = c
+            best = order.clone()
+        }
+    }
+
+    // Coordinates, one component at a time, left to right.
+    let ncomp: u64 = 0
+    for c in comp {
+        ncomp = std.num.max(ncomp, c + 1)
+    }
+    let clayers: Vec<Vec<Vec<u64>>> = Vec.filled(ncomp, [])
+    for l in 0..nl {
+        for v in best[l] {
+            let c = vcomp[v]
+            while clayers[c].len() <= l {
+                clayers[c].push([])
+            }
+            clayers[c][l].push(v)
+        }
+    }
+    let x: Vec<f32> = Vec.filled(nv, 0.0)
+    let offset = origin.x
+    for c in 0..ncomp {
+        ly_assign_x(clayers[c], vw, pred, succ, o.h_gap, mut x)
+        let lo = std.f32.INFINITY
+        for nodes in clayers[c] {
+            for v in nodes {
+                if v < n {
+                    lo = std.f32.min(lo, x[v])
+                }
+            }
+        }
+        let hi = offset
+        for nodes in clayers[c] {
+            for i in 0..nodes.len() {
+                let v = nodes[i]
+                x[v] = x[v] - lo + offset
+                // The shift can round two touching boxes into a sliver of overlap; re-assert order.
+                if i > 0 {
+                    x[v] = std.f32.max(x[v], x[nodes[i - 1]] + vw[nodes[i - 1]] + o.h_gap)
+                }
+                if v < n {
+                    hi = std.f32.max(hi, x[v] + vw[v])
+                }
+            }
+        }
+        offset = hi + o.h_gap
+    }
+    let tallest: Vec<f32> = Vec.filled(nl, 0.0)
+    for v in 0..n {
+        tallest[layer[v]] = std.f32.max(tallest[layer[v]], sizes[v].h)
+    }
+    let top: Vec<f32> = []
+    let y = origin.y
+    for l in 0..nl {
+        top.push(y)
+        y += tallest[l] + o.v_gap
+    }
+    LyLayered { pos: [LPos { x: x[v], y: top[layer[v]] } for v in 0..n], crossings_before: before, crossings_after: best_c }
+}
+
+// ---------- force ----------
+
+/// Adds the repulsive force between `i` and `j` (k^2 / d) when they are closer than `cutoff`.
+/// Coincident nodes are pushed apart along a fixed index-derived direction.
+priv fn ly_repel(i: u64, j: u64, cx: Vec<f32>, cy: Vec<f32>, k: f32, cutoff: f32, mut dx: Vec<f32>, mut dy: Vec<f32>) {
+    let ex = cx[i] - cx[j]
+    let ey = cy[i] - cy[j]
+    let d2 = ex * ex + ey * ey
+    if d2 < 0.0001 {
+        ex = 0.01 * (i % 7 + 1).to_f32()
+        ey = 0.01 * (j % 5 + 1).to_f32()
+        d2 = ex * ex + ey * ey
+    }
+    let d = std.f32.sqrt(d2)
+    if d >= cutoff {
+        return
+    }
+    let f = k * k / d2
+    dx[i] += ex * f
+    dy[i] += ey * f
+    dx[j] -= ex * f
+    dy[j] -= ey * f
+}
+
+/// Grid-binned repulsion: nodes are binned into square cells of side >= 2k (grown until there
+/// are at most ~4n cells) and only nodes in the same or adjacent cells, closer than one cell,
+/// repel. O(n) cells, near-linear work for spread-out layouts.
+priv fn ly_repel_grid(cx: Vec<f32>, cy: Vec<f32>, k: f32, mut dx: Vec<f32>, mut dy: Vec<f32>) {
+    let n = cx.len()
+    let lx = std.f32.INFINITY
+    let ly = std.f32.INFINITY
+    let hx = std.f32.NEG_INFINITY
+    let hy = std.f32.NEG_INFINITY
+    for i in 0..n {
+        lx = std.f32.min(lx, cx[i])
+        ly = std.f32.min(ly, cy[i])
+        hx = std.f32.max(hx, cx[i])
+        hy = std.f32.max(hy, cy[i])
+    }
+    let limit = (4 * n + 64).to_f32()
+    let cell = loop (c: f32 = 2.0 * k) {
+        let fx = std.f32.floor((hx - lx) / c) + 1.0
+        let fy = std.f32.floor((hy - ly) / c) + 1.0
+        if fx * fy <= limit {
+            break c
+        }
+        continue(c * 2.0)
+    }
+    let gx = std.f32.floor((hx - lx) / cell).to_u64() + 1
+    let gy = std.f32.floor((hy - ly) / cell).to_u64() + 1
+    let cell_of: Vec<u64> = []
+    let start: Vec<u64> = Vec.filled(gx * gy + 1, 0u64)
+    for i in 0..n {
+        let ix = std.num.min(((cx[i] - lx) / cell).to_u64(), gx - 1)
+        let iy = std.num.min(((cy[i] - ly) / cell).to_u64(), gy - 1)
+        let c = iy * gx + ix
+        cell_of.push(c)
+        start[c + 1] += 1
+    }
+    for c in 0..(gx * gy) {
+        start[c + 1] += start[c]
+    }
+    let fill = start.clone()
+    let items: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        items[fill[cell_of[i]]] = i
+        fill[cell_of[i]] += 1
+    }
+    for i in 0..n {
+        let ix = cell_of[i] % gx
+        let iy = cell_of[i] / gx
+        let x0 = if ix > 0 { ix - 1 } else { 0 }
+        let y0 = if iy > 0 { iy - 1 } else { 0 }
+        for ny in y0..=std.num.min(iy + 1, gy - 1) {
+            for nx in x0..=std.num.min(ix + 1, gx - 1) {
+                let c = ny * gx + nx
+                for s in start[c]..start[c + 1] {
+                    let j = items[s]
+                    if j > i {
+                        ly_repel(i, j, cx, cy, k, cell, mut dx, mut dy)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Removes overlaps while keeping every x: nodes are visited by left edge (then index) and each
+/// is pushed down below any already placed node it would overlap (closer than `gap`).
+priv fn ly_remove_overlaps(pos: Vec<LPos>, sizes: Vec<LSize>, gap: f32) -> Vec<LPos> {
+    let n = pos.len()
+    let idx: Vec<u64> = [i for i in 0..n]
+    idx.sort_by { a, b =>
+        match ly_cmp_f32(pos[a].x, pos[b].x) {
+            .Equal => a.cmp(b),
+            o => o,
+        }
+    }
+    let out = pos.clone()
+    let active: Vec<u64> = []
+    for i in idx {
+        let left = out[i].x
+        active.retain { j => out[j].x + sizes[j].w + gap > left }
+        // One pass in top-to-bottom order suffices: a node skipped because it lies wholly below
+        // means every later one does too, and y only grows.
+        let by_y = active.clone()
+        by_y.sort_by { a, b =>
+            match ly_cmp_f32(out[a].y, out[b].y) {
+                .Equal => a.cmp(b),
+                o => o,
+            }
+        }
+        let y = out[i].y
+        for j in by_y {
+            if y < out[j].y + sizes[j].h + gap && out[j].y < y + sizes[i].h + gap {
+                y = out[j].y + sizes[j].h + gap
+            }
+        }
+        out[i] = LPos { x: left, y }
+        active.push(i)
+    }
+    out
+}

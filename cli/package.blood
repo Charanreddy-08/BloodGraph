@@ -1,0 +1,15 @@
+/// The `bloodgraph` command-line tool.
+Package {
+    name: "bloodgraph.cli"
+    version: "0.1.0"
+    entry: "bloodgraph.cli.main"
+    caps: [.Fs, .Env, .Clock, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bloodgraph", caps: [] },
+        Dep { name: "bloodgraph.index", caps: [.Fs, .Env, .Clock, .Stdio, .Process] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "mcp", source: .Blood },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+    ]
+}

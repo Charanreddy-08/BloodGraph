@@ -1,0 +1,13 @@
+/// BloodGraph host side: repository scanner, Git CLI integration and SQLite index storage.
+Package {
+    name: "bloodgraph.index"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Clock, .Stdio, .Process]
+    test_caps: [.Fs, .Env, .Clock, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bloodgraph", caps: [] },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

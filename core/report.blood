@@ -1,0 +1,217 @@
+/// Markdown and JSON renderings of repository metrics, cycles and change impact.
+namespace bloodgraph
+
+const AL_IMPACT_NOTE: str = "Potential static dependency impact — not guaranteed runtime breakage."
+
+/// Display name of a node: its path, or its name when it has none (externals).
+priv fn al_label(g: Graph, n: u64) -> str {
+    let node = g.nodes[n]
+    if node.path.is_empty() { node.name.clone() } else { node.path.clone() }
+}
+
+/// Escapes a value for a markdown table cell.
+priv fn al_cell(s: str) -> str { s.replace("|", "\\|") }
+
+/// Node labels joined with " -> ".
+priv fn al_chain(g: Graph, path: Vec<u64>) -> str {
+    std.text.join([al_label(g, n) for n in path], " -> ")
+}
+
+priv fn al_ranked_table(g: Graph, mut out: str, title: str, column: str, rows: Vec<Ranked>) {
+    out.push("\n## $title\n\n")
+    if rows.is_empty() {
+        out.push("None.\n")
+        return
+    }
+    out.push("| File | $column |\n|---|---:|\n")
+    for r in rows { out.push("| ${al_cell(al_label(g, r.node))} | ${r.value} |\n") }
+}
+
+/// Architecture report in markdown: summary table, `cycles` (each with one concrete cycle path along
+/// `DEP_EDGES`), most depended-on and most coupled files, per-directory distribution, unresolved
+/// imports (file, specifier, line) and externals with the number of importing files.
+pub fn report_markdown(g: Graph, repo: str, m: RepoMetrics, cycles: Vec<Vec<u64>>) -> str {
+    let out = "# Architecture report: $repo\n\n## Summary\n\n| Metric | Value |\n|---|---:|\n"
+    out.push("| Files scanned | ${m.total_files} |\n")
+    out.push("| Source files | ${m.source_files} |\n")
+    out.push("| Symbols | ${m.symbols} |\n")
+    out.push("| Edges | ${m.edges} |\n")
+    out.push("| Dependency edges | ${m.dep_edges} |\n")
+    out.push("| External packages | ${m.externals} |\n")
+    out.push("| Unresolved imports | ${m.unresolved_imports} |\n")
+    out.push("| Ambiguous imports | ${m.ambiguous_imports} |\n")
+    out.push("| Dependency cycles | ${m.cycle_groups} |\n")
+    out.push("| Files in cycles | ${m.files_in_cycles} |\n")
+    out.push("| Max dependency depth | ${m.max_depth} |\n")
+    out.push("\n## Cycles\n\n")
+    if cycles.is_empty() { out.push("None.\n") }
+    for i in 0..cycles.len() {
+        let path = cycle_path(g, cycles[i], DEP_EDGES)
+        let shown = if path.is_empty() { "no DEP_EDGES cycle path found" } else { "`${al_chain(g, path)}`" }
+        out.push("${i + 1}. ${cycles[i].len()} files: $shown\n")
+    }
+    al_ranked_table(g, mut out, "Most depended-on files", "Importing files", m.most_depended)
+    al_ranked_table(g, mut out, "Most coupled files", "Fan-in + fan-out", m.most_coupled)
+    out.push("\n## Files by directory\n\n")
+    if m.by_dir.is_empty() {
+        out.push("None.\n")
+    } else {
+        out.push("| Directory | Files | Outgoing deps | Incoming deps |\n|---|---:|---:|---:|\n")
+        for d in m.by_dir { out.push("| ${al_cell(d.dir)} | ${d.files} | ${d.out_deps} | ${d.in_deps} |\n") }
+    }
+    out.push("\n## Unresolved imports\n\n")
+    let unresolved: Vec<(str, u32, str)> = []
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) != 0u32 && e.status == .Unresolved {
+            unresolved.push((al_label(g, e.from), e.loc.line, e.detail.clone()))
+        }
+    }
+    unresolved.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => match a.1.cmp(b.1) {
+                .Equal => a.2.cmp(b.2)
+                o => o
+            }
+            o => o
+        }
+    }
+    if unresolved.is_empty() {
+        out.push("None.\n")
+    } else {
+        out.push("| File | Specifier | Line |\n|---|---|---:|\n")
+        for u in unresolved { out.push("| ${al_cell(u.0)} | ${al_cell(u.2)} | ${u.1} |\n") }
+    }
+    out.push("\n## External packages\n\n")
+    let ext: Vec<Ranked> = []
+    for x in g.of_kind(.External) {
+        let count: u64 = 0
+        for s in g.sources(x, DEP_EDGES) {
+            if g.nodes[s].kind == .File { count += 1 }
+        }
+        ext.push(Ranked { node: x, value: count })
+    }
+    ext.sort_by { a, b =>
+        match b.value.cmp(a.value) {
+            .Equal => al_label(g, a.node).cmp(al_label(g, b.node))
+            o => o
+        }
+    }
+    if ext.is_empty() {
+        out.push("None.\n")
+    } else {
+        out.push("| Package | Importing files |\n|---|---:|\n")
+        for r in ext { out.push("| ${al_cell(al_label(g, r.node))} | ${r.value} |\n") }
+    }
+    out
+}
+
+priv fn al_impact_list(g: Graph, mut out: str, imp: Impact, title: str, nodes: Vec<u64>) {
+    out.push("\n## $title (${nodes.len()})\n\n")
+    if nodes.is_empty() {
+        out.push("None.\n")
+        return
+    }
+    let path_of: Map<u64, u64> = Map.new()
+    for i in 0..imp.paths.len() { path_of.insert(imp.paths[i].target, i) }
+    for n in nodes {
+        out.push("- ${al_label(g, n)}")
+        if path_of.lookup(n) is .Some(i) { out.push(" (via `${al_chain(g, imp.paths[i].path)}`)") }
+        out.push("\n")
+    }
+}
+
+/// Change-impact report in markdown: changed files, paths with no file in the graph, and the
+/// directly and transitively affected files with their dependency paths.
+pub fn report_impact(g: Graph, imp: Impact, title: str) -> str {
+    let out = "# $title\n\n$AL_IMPACT_NOTE\n\n## Changed files (${imp.changed.len()})\n\n"
+    if imp.changed.is_empty() { out.push("None.\n") }
+    for n in imp.changed { out.push("- ${al_label(g, n)}\n") }
+    if !imp.missing.is_empty() {
+        out.push("\n## Not in the graph (${imp.missing.len()})\n\nDeleted, renamed or non-source paths; their dependents are not traced.\n\n")
+        for p in imp.missing { out.push("- $p\n") }
+    }
+    al_impact_list(g, mut out, imp, "Directly affected", imp.direct)
+    al_impact_list(g, mut out, imp, "Transitively affected", imp.transitive)
+    out
+}
+
+@derive(std.Json)
+priv struct AlPathJson {
+    target: str
+    path: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AlImpactJson {
+    changed: Vec<str>
+    missing: Vec<str>
+    direct: Vec<str>
+    transitive: Vec<str>
+    paths: Vec<AlPathJson>
+    note: str
+}
+
+/// Impact as JSON: `{changed, missing, direct, transitive, paths: [{target, path}], note}` with
+/// file paths instead of node ids.
+pub fn impact_json(g: Graph, imp: Impact) -> str {
+    std.json.encode(AlImpactJson {
+        changed: [al_label(g, n) for n in imp.changed]
+        missing: imp.missing.clone()
+        direct: [al_label(g, n) for n in imp.direct]
+        transitive: [al_label(g, n) for n in imp.transitive]
+        paths: [AlPathJson { target: al_label(g, p.target), path: [al_label(g, n) for n in p.path] } for p in imp.paths]
+        note: AL_IMPACT_NOTE
+    })
+}
+
+@derive(std.Json)
+priv struct AlRankedJson {
+    path: str
+    value: u64
+}
+
+@derive(std.Json)
+priv struct AlDirJson {
+    dir: str
+    files: u64
+    out_deps: u64
+    in_deps: u64
+}
+
+@derive(std.Json)
+priv struct AlMetricsJson {
+    total_files: u64
+    source_files: u64
+    symbols: u64
+    edges: u64
+    dep_edges: u64
+    externals: u64
+    unresolved_imports: u64
+    ambiguous_imports: u64
+    cycle_groups: u64
+    files_in_cycles: u64
+    max_depth: u64
+    most_depended: Vec<AlRankedJson>
+    most_coupled: Vec<AlRankedJson>
+    by_dir: Vec<AlDirJson>
+}
+
+/// Metrics as JSON with the same field names as `RepoMetrics`; ranked entries are `{path, value}`.
+pub fn metrics_json(m: RepoMetrics, g: Graph) -> str {
+    std.json.encode(AlMetricsJson {
+        total_files: m.total_files
+        source_files: m.source_files
+        symbols: m.symbols
+        edges: m.edges
+        dep_edges: m.dep_edges
+        externals: m.externals
+        unresolved_imports: m.unresolved_imports
+        ambiguous_imports: m.ambiguous_imports
+        cycle_groups: m.cycle_groups
+        files_in_cycles: m.files_in_cycles
+        max_depth: m.max_depth
+        most_depended: [AlRankedJson { path: al_label(g, r.node), value: r.value } for r in m.most_depended]
+        most_coupled: [AlRankedJson { path: al_label(g, r.node), value: r.value } for r in m.most_coupled]
+        by_dir: [AlDirJson { dir: d.dir.clone(), files: d.files, out_deps: d.out_deps, in_deps: d.in_deps } for d in m.by_dir]
+    })
+}

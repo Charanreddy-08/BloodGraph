@@ -1,0 +1,175 @@
+/// The center graph canvas: group boxes and nodes as paint marks (unlimited), edges as line +
+/// arrow strokes split across canvases of `EDGES_PER_CANVAS` (a canvas holds at most 256 strokes
+/// and 128 triangles). At most `MAX_EDGES` on-screen edges are drawn; the footer says when capped.
+namespace bloodgraph.desktop
+
+pub const EDGES_PER_CANVAS: u64 = 120
+pub const EDGE_CANVASES: u64 = 10
+pub const MAX_EDGES: u64 = 1200
+
+/// Screen rect of visible node `i`.
+priv fn dk_screen(s: State, i: u64) -> ui.Rect {
+    let p = s.pos[i]
+    let z = s.zoom
+    ui.Rect.new(s.ox + p.x * z, s.oy + p.y * z, s.sizes[i].w * z, s.sizes[i].h * z)
+}
+
+priv fn dk_on_screen(r: ui.Rect, cw: f32, ch: f32) -> bool {
+    r.x + r.w >= 0.0 && r.y + r.h >= 0.0 && r.x <= cw && r.y <= ch
+}
+
+priv fn dk_edge_touches_sel(s: State, e: VEdge) -> bool {
+    s.selected >= 0 && (s.vis[e.a].to_i64() == s.selected || s.vis[e.b].to_i64() == s.selected)
+}
+
+/// Indices into `s.vedges` to draw: edges whose bounding box meets the canvas, selected-node edges
+/// first, then cycle edges, then the rest; at most `MAX_EDGES`. Second value: on-screen total.
+pub fn edge_plan(s: State, cw: f32, ch: f32) -> (Vec<u64>, u64) {
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for k in 0..s.vedges.len() {
+        let e = s.vedges[k]
+        let a = dk_screen(s, e.a)
+        let b = dk_screen(s, e.b)
+        let x0 = std.f32.min(a.x, b.x)
+        let y0 = std.f32.min(a.y, b.y)
+        let x1 = std.f32.max(a.x + a.w, b.x + b.w)
+        let y1 = std.f32.max(a.y + a.h, b.y + b.h)
+        if !dk_on_screen(ui.Rect.new(x0, y0, x1 - x0, y1 - y0), cw, ch) { continue }
+        if dk_edge_touches_sel(s, e) { first.push(k) } else if e.cyc { second.push(k) } else { rest.push(k) }
+    }
+    let total = first.len() + second.len() + rest.len()
+    first.append_copy(second)
+    first.append_copy(rest)
+    first.truncate(MAX_EDGES)
+    (first, total)
+}
+
+priv fn dk_draw_edge(s: State, e: VEdge, mut c: ui.canvas.Ctx) {
+    let a = dk_screen(s, e.a)
+    let b = dk_screen(s, e.b)
+    let acx = a.x + a.w / 2.0
+    let acy = a.y + a.h / 2.0
+    let bcx = b.x + b.w / 2.0
+    let bcy = b.y + b.h / 2.0
+    let p0 = ui.canvas.Pt.new(acx, a.y + a.h)
+    let p1 = ui.canvas.Pt.new(bcx, b.y)
+    if b.y > a.y + a.h {
+        p0 = ui.canvas.Pt.new(acx, a.y + a.h)
+        p1 = ui.canvas.Pt.new(bcx, b.y)
+    } else if a.y > b.y + b.h {
+        p0 = ui.canvas.Pt.new(acx, a.y)
+        p1 = ui.canvas.Pt.new(bcx, b.y + b.h)
+    } else if bcx >= acx {
+        p0 = ui.canvas.Pt.new(a.x + a.w, acy)
+        p1 = ui.canvas.Pt.new(b.x, bcy)
+    } else {
+        p0 = ui.canvas.Pt.new(a.x, acy)
+        p1 = ui.canvas.Pt.new(b.x + b.w, bcy)
+    }
+    let sel = dk_edge_touches_sel(s, e)
+    let ink = if sel { dk_rgb(C_TEXT) } else if e.cyc { dk_rgb(C_RED) } else { dk_rgb(C_EDGE) }
+    let width = if sel { 2.2 } else if e.cyc { 1.8 } else { 1.1 }
+    c.line(p0, p1, ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND })
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 1.0 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let size = std.num.clamp(9.0 * s.zoom, 4.0, 10.0)
+    let bx = p1.x - ux * size
+    let by = p1.y - uy * size
+    let px = -uy * size * 0.45
+    let py = ux * size * 0.45
+    c.tri_solid(p1, ui.canvas.Pt.new(bx + px, by + py), ui.canvas.Pt.new(bx - px, by - py), ink, 0u32)
+}
+
+priv fn dk_node_colors(s: State, id: u64) -> (u32, u32, u32) {
+    match s.graph.nodes[id].kind {
+        .External => (C_EXT_FILL, C_EXT, C_EXT_TEXT)
+        .Unresolved => (C_UNRES_FILL, C_ORANGE, C_UNRES_TEXT)
+        _ => if s.cyc_comp[id] != 0 { (C_CARD, C_RED_DEEP, C_TEXT) } else { (C_CARD, C_BORDER, C_TEXT) }
+    }
+}
+
+pub fn graph_view(s: State, st: Sty, cw: f32, ch: f32, mut v: ui.View<Msg>) {
+    if !s.has_graph {
+        v.col("graph_empty", ui.Box { h: .Fill, gap: 8.0, style: st.pad }) { mut v =>
+            v.text("t", "not indexed yet", st.h1)
+            v.text("d", "Enter a repository path in the top bar and press Index. The index is stored outside the repository.", st.muted)
+        }
+        return
+    }
+    let (plan, total) = edge_plan(s, cw, ch)
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(dk_rgb(C_BG)) })
+    let active = s.drag >= 0 || s.panning
+    v.stack("graph", ui.Box { w: .Fill, h: .Fixed { pt: ch }, style: clip }) { mut v =>
+        let z = s.zoom
+        for gb in s.groups {
+            let at = ui.Rect.new(s.ox + gb.x * z, s.oy + gb.y * z, gb.w * z, gb.h * z)
+            if !dk_on_screen(at, cw, ch) { continue }
+            let _ = v.paint_rect(ui.PaintRect { at, fill: dk_rgb(C_GROUP), radius: 8.0 * z, border_w: 1.0, border_color: dk_rgb(C_BORDER) })
+            if z * 12.0 >= 6.0 {
+                let _ = v.paint_text(gb.name, ui.PaintText { at: ui.Rect.new(at.x + 10.0 * z, at.y + 6.0 * z, at.w, 18.0 * z), color: dk_rgb(C_MUTED), font: ui.Font.sized(12.0 * z, ui.FACE_SEMIBOLD) })
+            }
+        }
+        let chunks = (plan.len() + EDGES_PER_CANVAS - 1) / EDGES_PER_CANVAS
+        for c in 0..chunks {
+            let lo = c * EDGES_PER_CANVAS
+            let hi = std.num.min(lo + EDGES_PER_CANVAS, plan.len())
+            v.canvas("edges$c", ui.Size { w: cw, h: ch }) { mut cx, _ =>
+                for k in lo..hi { dk_draw_edge(s, s.vedges[plan[k]], mut cx) }
+            }
+        }
+        v.stack("nodes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let shown: Vec<u64> = []
+            for i in 0..s.vis.len() {
+                let at = dk_screen(s, i)
+                if !dk_on_screen(at, cw, ch) { continue }
+                shown.push(i)
+                let id = s.vis[i]
+                let (fill, border, _) = dk_node_colors(s, id)
+                let sel = s.selected == id.to_i64()
+                let _ = v.paint_rect(ui.PaintRect {
+                    at, fill: if sel { dk_rgb(C_SEL_FILL) } else { dk_rgb(fill) }, radius: 6.0 * z
+                    border_w: if sel { 2.0 } else { 1.0 }, border_color: if sel { dk_rgb(C_RED) } else { dk_rgb(border) }
+                })
+            }
+            if z * 12.0 >= 5.0 {
+                for i in shown {
+                    let at = dk_screen(s, i)
+                    let id = s.vis[i]
+                    let (_, _, ink) = dk_node_colors(s, id)
+                    let font = ui.Font.sized(12.0 * z, if s.selected == id.to_i64() { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                    let _ = v.paint_text(node_label(s.graph, id), ui.PaintText { at: ui.Rect.new(at.x + 10.0 * z, at.y + 7.0 * z, at.w - 14.0 * z, 17.0 * z), color: dk_rgb(ink), font })
+                }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(Msg.Down { x: e.x, y: e.y, w: e.rect.w, h: e.rect.h })
+                .Move => if active { .Send(Msg.Move { x: e.x, y: e.y }) } else { .Pass }
+                .Up { .. } => .Send(Msg.Up)
+                .Wheel { dy, .. } => .Send(Msg.Wheel { x: e.x, y: e.y, dy })
+                _ => .Pass
+            }
+        }
+    }
+    let cap = if total > plan.len() { "  |  edge cap: drawing ${plan.len()} of $total on-screen edges (canvas limit), use Focus or filters" } else { "" }
+    let focus = if s.focus { "  |  focus: depth ${s.depth}, ${dk_dir_label(s.dir)}" } else { "" }
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT_H }, align: .Center, style: st.foot }) { mut v =>
+        v.text("info", "${s.vis.len()} nodes, ${s.vedges.len()} edges  |  zoom ${(s.zoom * 100.0).to_u64()}%$focus$cap", if cap.is_empty() { st.small } else { st.warn })
+        v.space()
+        v.text("legend", "white: file  blue: external  orange: unresolved  red edge: cycle", st.small)
+    }
+}
+
+pub fn dk_dir_label(d: Dir) -> str {
+    match d {
+        .Deps => "dependencies"
+        .Dependents => "dependents"
+        .Both => "both directions"
+    }
+}

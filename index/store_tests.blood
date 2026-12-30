@@ -1,0 +1,255 @@
+namespace bloodgraph.index
+
+priv fn ix_t_facts(path: str, diag: bool) -> bloodgraph.FileFacts {
+    let f = bloodgraph.FileFacts {
+        path: path.clone(), lang: .TypeScript,
+        imports: [bloodgraph.ImportRef { spec: "./b", kind: .Static, names: ["x", "default"], locals: ["x", "B"], type_only: true, loc: bloodgraph.Loc { line: 1, col: 1 } }],
+        exports: [bloodgraph.ExportRef { name: "a", local: "aa", loc: bloodgraph.Loc { line: 2, col: 8 } }],
+        symbols: [bloodgraph.Symbol { name: "A", kind: .Class, exported: true, extends: ["Base"], implements: ["I"], loc: bloodgraph.Loc { line: 3, col: 1 } }],
+        calls: [bloodgraph.CallRef { callee: "obj.run", caller: "A.go", loc: bloodgraph.Loc { line: 4, col: 5 } }],
+        lines: 4,
+    }
+    if diag { f.diagnostics.push(bloodgraph.Diagnostic { msg: "unterminated string \"ü\"", loc: bloodgraph.Loc { line: 4, col: 9 } }) }
+    f
+}
+
+priv fn ix_t_record(path: str, hash: str) -> FileRecord {
+    FileRecord { path: path.clone(), lang: "typescript", size: 120, mtime_ns: 1700000000123456789, hash: hash.clone() }
+}
+
+/// A small graph with every column populated, including a duplicate-free multi-edge pair.
+priv fn ix_t_graph(files: Vec<str>) -> bloodgraph.Graph {
+    let g = bloodgraph.Graph.new()
+    let repo = g.add_node(.Repository, "repo:", "repo", "")
+    for f in files {
+        let id = g.add_node(.File, "file:$f", f, f)
+        g.nodes[id].lang = "typescript"
+        let _ = g.add_edge(bloodgraph.Edge { from: repo, to: id, kind: .Contains })
+        let s = g.add_node(.Class, "sym:$f#A", "A", f)
+        g.nodes[s].loc = bloodgraph.Loc { line: 3, col: 1 }
+        let _ = g.add_edge(bloodgraph.Edge { from: id, to: s, kind: .Contains, loc: bloodgraph.Loc { line: 3, col: 1 } })
+    }
+    let ext = g.add_node(.External, "ext:express", "express", "")
+    let unr = g.add_node(.Unresolved, "unresolved:src/a.ts|./x", "./x", "src/a.ts")
+    let _ = g.add_edge(bloodgraph.Edge { from: 1, to: ext, kind: .Imports, status: .External, detail: "express", loc: bloodgraph.Loc { line: 1, col: 1 } })
+    let _ = g.add_edge(bloodgraph.Edge { from: 1, to: unr, kind: .Imports, status: .Unresolved, detail: "./x", type_only: true, dynamic: true, loc: bloodgraph.Loc { line: 2, col: 3 } })
+    let _ = g.add_edge(bloodgraph.Edge { from: 1, to: ext, kind: .Calls, status: .Ambiguous, detail: "express" })
+    g
+}
+
+priv fn ix_t_same_graph(a: bloodgraph.Graph, b: bloodgraph.Graph) -> bool {
+    a.nodes == b.nodes && a.edges == b.edges && a.out_edges == b.out_edges && a.in_edges == b.in_edges
+        && b.problems().is_empty()
+}
+
+priv fn ix_t_count(table_where: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    // Test-only: callers pass fixed literal SQL fragments.
+    sql.scalar<i64>("SELECT count(*) FROM $table_where", [])?
+}
+
+test "index: store schema creation is idempotent" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        store_open()?
+        assert ix_t_count("schema_migrations")? == 1
+        for t in ["meta", "files", "nodes", "edges", "diagnostics", "index_runs", "layouts", "views", "prefs"] {
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", [sql.text(t)])? == 1
+        }
+        for ix in ["edges_src", "edges_dst", "nodes_path"] {
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?", [sql.text(ix)])? == 1
+        }
+    }
+}
+
+test "index: store refuses a newer schema" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        let _ = sql.exec("INSERT INTO schema_migrations(version, name, checksum) VALUES(2, 'future', 'x')", [])?
+        let refused = try { store_open()?; false } catch { StoreError { msg } => msg.contains("newer"), e => fail e }
+        assert refused
+    }
+}
+
+test "index: save and load graph round trip" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        let g = ix_t_graph(["src/a.ts", "src/b.ts"])
+        save_index([ix_t_record("src/a.ts", "h1"), ix_t_record("src/b.ts", "h2")], [ix_t_facts("src/a.ts", true), ix_t_facts("src/b.ts", false)], [], g)?
+        let back = load_graph()?
+        assert ix_t_same_graph(g, back)
+        assert back.find("ext:express") == g.find("ext:express")
+        assert back.edges[back.edges.len() - 2].type_only && back.edges[back.edges.len() - 2].dynamic
+        assert back.edges[back.edges.len() - 1].status == .Ambiguous
+        // An empty database gives an empty graph.
+        save_index([], [], [], bloodgraph.Graph.new())?
+        assert load_graph()?.nodes.is_empty()
+    }
+}
+
+test "index: facts and records round trip" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        let facts: Vec<bloodgraph.FileFacts> = [ix_t_facts("src/a.ts", true), ix_t_facts("src/b.ts", false)]
+        let recs: Vec<FileRecord> = [ix_t_record("src/a.ts", "h1"), ix_t_record("src/b.ts", "h2")]
+        save_index(recs, facts, [], bloodgraph.Graph.new())?
+        assert load_facts()? == facts
+        assert load_records()? == recs
+        assert sql.scalar<i64>("SELECT parse_ok FROM files WHERE path = 'src/a.ts'", [])? == 0
+        assert sql.scalar<i64>("SELECT parse_ok FROM files WHERE path = 'src/b.ts'", [])? == 1
+        assert ix_t_count("diagnostics")? == 1
+    }
+}
+
+test "index: corrupt facts json is a StoreError" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        save_index([ix_t_record("a.ts", "h")], [ix_t_facts("a.ts", false)], [], bloodgraph.Graph.new())?
+        let _ = sql.exec("UPDATE files SET facts_json = '{not json' WHERE path = 'a.ts'", [])?
+        let bad = try { let _ = load_facts()?; false } catch { StoreError { msg } => msg.contains("a.ts"), e => fail e }
+        assert bad
+    }
+}
+
+test "index: incremental save leaves exactly the right rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        let names: Vec<str> = ["a.ts", "b.ts", "c.ts"]
+        save_index([ix_t_record("a.ts", "1"), ix_t_record("b.ts", "2"), ix_t_record("c.ts", "3")],
+            [ix_t_facts("a.ts", true), ix_t_facts("b.ts", true), ix_t_facts("c.ts", true)], [], ix_t_graph(names))?
+        assert ix_t_count("diagnostics")? == 3
+        let g2 = ix_t_graph(["a.ts", "b.ts"])
+        save_index([ix_t_record("b.ts", "22")], [ix_t_facts("b.ts", false)], ["c.ts"], g2)?
+        assert load_records()? == [ix_t_record("a.ts", "1"), ix_t_record("b.ts", "22")]
+        let facts = load_facts()?
+        assert facts.len() == 2
+        assert facts[0].diagnostics.len() == 1
+        assert facts[1].diagnostics.is_empty()
+        assert ix_t_count("diagnostics")? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM diagnostics WHERE path = 'a.ts'", [])? == 1
+        assert ix_t_same_graph(g2, load_graph()?)
+        assert ix_t_count("nodes")? == g2.nodes.len().to_i64()
+        assert ix_t_count("edges")? == g2.edges.len().to_i64()
+        assert sql.scalar<i64>("SELECT count(*) FROM nodes WHERE path = 'c.ts'", [])? == 0
+    }
+}
+
+test "index: save_index rejects misaligned records and facts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        let r: Option<()> = try save_index([ix_t_record("a.ts", "1")], [], [], bloodgraph.Graph.new())
+        assert r.is_none()
+        assert load_records()?.is_empty()
+    }
+}
+
+test "index: layouts views prefs and meta" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        save_layout("main", ["file:b.ts", "file:a.ts"], [1.5, -2.0], [3.25, 4.0])?
+        save_layout("other", ["x"], [0.0], [0.0])?
+        assert load_layout("main")? == [LayoutPoint { key: "file:a.ts", x: -2.0, y: 4.0 }, LayoutPoint { key: "file:b.ts", x: 1.5, y: 3.25 }]
+        save_layout("main", ["file:c.ts"], [9.0], [8.0])?
+        assert load_layout("main")? == [LayoutPoint { key: "file:c.ts", x: 9.0, y: 8.0 }]
+        assert load_layout("other")?.len() == 1
+        assert load_layout("none")?.is_empty()
+        let bad: Option<()> = try save_layout("main", ["a"], [], [])
+        assert bad.is_none()
+        assert load_view("v")? == .None
+        save_view("v", "{\"filter\":\"src\"}")?
+        save_view("v", "{\"filter\":\"lib\"}")?
+        assert load_view("v")? == .Some("{\"filter\":\"lib\"}")
+        assert load_pref("theme")? == .None
+        save_pref("theme", "dark")?
+        assert load_pref("theme")? == .Some("dark")
+        assert get_meta("root")? == .None
+        set_meta("root", "/repo; DROP TABLE files")?
+        assert get_meta("root")? == .Some("/repo; DROP TABLE files")
+        assert ix_t_count("files")? == 0
+    }
+}
+
+test "index: index runs and interrupted run detection" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        assert interrupted_runs()? == 0
+        let id = begin_run(100)?
+        assert interrupted_runs()? == 1
+        finish_run(id, 200, "ok", 3, 2, 1)?
+        assert interrupted_runs()? == 0
+        assert sql.scalar<i64>("SELECT files_parsed + files_reused * 10 + files_removed * 100 FROM index_runs WHERE id = ?", [sql.int(id)])? == 123
+        let id2 = begin_run(300)?
+        assert id2 > id
+    }
+}
+
+test "index: file-backed index survives reopen including an interrupted run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = std.path.join(std.r#test.TempDir.path(td), "index.db")
+        let g = ix_t_graph(["src/a.ts", "src/b.ts"])
+        let facts: Vec<bloodgraph.FileFacts> = [ix_t_facts("src/a.ts", true), ix_t_facts("src/b.ts", false)]
+        let recs: Vec<FileRecord> = [ix_t_record("src/a.ts", "h1"), ix_t_record("src/b.ts", "h2")]
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db, .{}) } {
+            store_open()?
+            save_index(recs, facts, [], g)?
+            set_meta("root", "/r")?
+            let _ = begin_run(5)?
+        }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db, .{}) } {
+            store_open()?
+            assert ix_t_same_graph(g, load_graph()?)
+            assert load_facts()? == facts
+            assert load_records()? == recs
+            assert get_meta("root")? == .Some("/r")
+            assert interrupted_runs()? == 1
+        }
+    }
+}
+
+test "index: index_path_for stays outside the repository" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ix-home")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Env.Test.set("HOME", std.path.join(root, "home"))
+        let p = index_path_for(repo)
+        assert p == std.path.join(root, "home/.cache/bloodgraph/${fingerprint(repo)}/index.db")
+        // A configured home inside the repository is skipped.
+        std.sys.Env.Test.set("BLOODGRAPH_HOME", std.path.join(repo, ".bg"))
+        std.sys.Env.Test.set("XDG_CACHE_HOME", std.path.join(root, "xdg"))
+        let q = index_path_for(repo)
+        assert q == std.path.join(root, "xdg/bloodgraph/${fingerprint(repo)}/index.db")
+        assert !q.starts_with(repo)
+        std.sys.Env.Test.set("BLOODGRAPH_HOME", std.path.join(root, "bg"))
+        assert index_path_for(repo) == std.path.join(root, "bg/${fingerprint(repo)}/index.db")
+        // The same root through a relative-looking path maps to the same database.
+        assert index_path_for(std.path.join(repo, "../repo")) == index_path_for(repo)
+        // A relative home is ignored.
+        std.sys.Env.Test.set("BLOODGRAPH_HOME", "rel/home")
+        assert index_path_for(repo).starts_with(std.path.join(root, "xdg"))
+        // When every candidate (including /tmp/bloodgraph) is inside the root, there is no location.
+        assert index_path_for("/") == ""
+    }
+}
+
+test "index: load_graph refuses unknown kinds and dangling edges" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        store_open()?
+        save_index([], [], [], ix_t_graph(["a.ts"]))?
+        let _ = sql.exec("UPDATE nodes SET kind = 'bogus' WHERE id = 0", [])?
+        let r1: Option<bloodgraph.Graph> = try load_graph()
+        assert r1.is_none()
+        save_index([], [], [], ix_t_graph(["a.ts"]))?
+        let _ = sql.exec("UPDATE edges SET dst = 999 WHERE id = 0", [])?
+        let r2: Option<bloodgraph.Graph> = try load_graph()
+        assert r2.is_none()
+        // A refused save leaves the previous graph intact.
+        save_index([], [], [], ix_t_graph(["a.ts"]))?
+        let r3: Option<()> = try save_index([ix_t_record("x.ts", "1")], [], [], bloodgraph.Graph.new())
+        assert r3.is_none()
+        assert ix_t_same_graph(ix_t_graph(["a.ts"]), load_graph()?)
+    }
+}

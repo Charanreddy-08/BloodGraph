@@ -1,0 +1,224 @@
+/// Module resolution for JS/TS import specifiers: relative paths with TypeScript extension
+/// probing, tsconfig `paths` aliases, `baseUrl`, workspace packages, and external/builtin
+/// classification. Pure: works only on the set of known repository files, never the disk.
+///
+/// Limitations: no `node_modules` lookup (every bare specifier that is not an alias, baseUrl
+/// hit or workspace package is External), no package.json `exports` subpath maps for workspace
+/// subpaths, no `rootDirs`, and absolute specifiers (`/x`) are always Unresolved.
+namespace bloodgraph
+
+/// One tsconfig `paths` entry. `pattern` may contain one `*`; `targets` are repo-relative and
+/// may contain one `*`, replaced by the text the pattern's `*` matched.
+@derive(Eq, Show)
+pub struct PathAlias {
+    pub pattern: str
+    pub targets: Vec<str> = []
+}
+
+/// A package that lives inside the repository (npm/yarn/pnpm workspace member).
+@derive(Eq, Show)
+pub struct WorkspacePackage {
+    pub name: str
+    /// Repo-relative package directory.
+    pub dir: str
+    /// Repo-relative entry file, or "" if unknown.
+    pub entry: str = ""
+}
+
+/// Everything resolution needs: the repository's files and its alias/package configuration.
+pub struct ResolverConfig {
+    /// Every repo-relative file path that exists.
+    pub files: Set<str> = Set.new()
+    pub aliases: Vec<PathAlias> = []
+    /// Repo-relative baseUrl ("" is the repository root).
+    pub base_url: Option<str> = .None
+    pub packages: Vec<WorkspacePackage> = []
+}
+
+/// A config with only a file set (no aliases, baseUrl or workspace packages).
+pub fn ResolverConfig.new(files: Set<str>) -> ResolverConfig {
+    ResolverConfig { files: files.clone() }
+}
+
+/// Outcome of resolving one specifier. `target` is a repo-relative file for Resolved/Ambiguous,
+/// a package name or specifier for External, and the attempted path (or the specifier) for
+/// Unresolved. `candidates` lists every existing match when Ambiguous.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub status: Resolution
+    pub target: str
+    pub candidates: Vec<str> = []
+}
+
+/// Probe order for extensionless paths.
+const RS_EXTS: Vec<str> = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".json"]
+
+const RS_BUILTINS: Vec<str> = ["fs", "path", "http", "https", "crypto", "url", "os", "child_process", "events", "stream", "util", "buffer", "assert", "zlib", "net", "tls", "dns", "readline", "worker_threads", "perf_hooks", "process", "querystring", "string_decoder", "timers", "tty", "dgram", "cluster", "module", "vm", "v8", "inspector", "async_hooks", "diagnostics_channel", "http2", "punycode", "repl", "trace_events", "wasi", "constants", "domain", "sys"]
+
+const RS_URL_PREFIXES: Vec<str> = ["node:", "bun:", "http:", "https:", "data:", "npm:", "jsr:"]
+
+/// The npm package a bare specifier names: `@scope/pkg/sub` -> `@scope/pkg`, `lodash/fp` ->
+/// `lodash`. Specifiers with a scheme (`node:fs`) are returned unchanged.
+pub fn package_name(spec: str) -> str {
+    if spec.contains(":") { return spec.clone() }
+    let parts = spec.split("/")
+    if spec.starts_with("@") && parts.len() >= 2 { return "${parts[0]}/${parts[1]}" }
+    parts[0].clone()
+}
+
+/// Resolves `.` and `..` segments and drops empty ones (so a leading `./` or `/` is stripped).
+/// Returns `.None` when `..` would climb above the root.
+pub fn normalize_path(p: str) -> Option<str> {
+    let out: Vec<str> = []
+    for seg in p.split("/") {
+        if seg == ".." {
+            if out.is_empty() { return .None }
+            out.truncate(out.len() - 1)
+        } else if seg != "" && seg != "." {
+            out.push(seg.clone())
+        }
+    }
+    .Some(std.text.join(out, "/"))
+}
+
+/// Directory part of a repo-relative path: `src/a/b.ts` -> `src/a`, `b.ts` -> "".
+pub fn dir_of(path: str) -> str {
+    let i = path.rfind("/") catch { NotFound => return "" }
+    rs_cut(path, 0, i)
+}
+
+/// Joins a directory and a relative path with `/` (no normalization; empty parts are skipped).
+pub fn join_path(dir: str, rel: str) -> str {
+    if dir.is_empty() { return rel.clone() }
+    if rel.is_empty() { return dir.clone() }
+    "$dir/$rel"
+}
+
+/// Resolves `spec` as imported from `from_file` (repo-relative). See the module doc and
+/// docs for the rule order: relative, absolute, URL/scheme, node builtins, tsconfig paths,
+/// baseUrl, workspace packages, then External by package name.
+pub fn resolve(cfg: ResolverConfig, from_file: str, spec: str) -> Resolved {
+    if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
+        let .Some(base) = normalize_path(join_path(dir_of(from_file), spec)) else {
+            return Resolved { status: .Unresolved, target: spec.clone() }
+        }
+        return rs_probe(cfg, base) ?? Resolved { status: .Unresolved, target: base }
+    }
+    // ponytail: absolute specifiers are filesystem paths outside the repo model.
+    if spec.starts_with("/") { return Resolved { status: .Unresolved, target: spec.clone() } }
+    if rs_is_builtin(spec) { return Resolved { status: .External, target: spec.clone() } }
+    if rs_best_alias(cfg.aliases, spec) is .Some(m) {
+        // Unresolved target: the first usable substituted target, else the spec itself.
+        let first: Option<str> = .None
+        for t in cfg.aliases[m.index].targets {
+            let .Some(p) = normalize_path(rs_substitute(t, m.capture)) else { continue }
+            if first.is_none() { first = .Some(p.clone()) }
+            if rs_probe(cfg, p) is .Some(r) { return r }
+        }
+        return Resolved { status: .Unresolved, target: first ?? spec.clone() }
+    }
+    if cfg.base_url is .Some(b) {
+        if normalize_path(join_path(b, spec)) is .Some(p) {
+            if rs_probe(cfg, p) is .Some(r) { return r }
+        }
+    }
+    for pkg in cfg.packages {
+        if spec == pkg.name {
+            if !pkg.entry.is_empty() && cfg.files.contains(pkg.entry) {
+                return Resolved { status: .Resolved, target: pkg.entry.clone() }
+            }
+            let idx = join_path(pkg.dir, "index")
+            return rs_probe(cfg, idx) ?? Resolved { status: .Unresolved, target: idx }
+        }
+        if spec.starts_with("${pkg.name}/") {
+            let sub = join_path(pkg.dir, rs_cut(spec, pkg.name.len() + 1, spec.len()))
+            let p = normalize_path(sub) ?? sub
+            return rs_probe(cfg, p) ?? Resolved { status: .Unresolved, target: p }
+        }
+    }
+    Resolved { status: .External, target: package_name(spec) }
+}
+
+priv fn rs_is_builtin(spec: str) -> bool {
+    for p in RS_URL_PREFIXES {
+        if spec.starts_with(p) { return true }
+    }
+    let head = spec.split("/")[0].clone()
+    RS_BUILTINS.contains(head)
+}
+
+/// Which alias matched and what its `*` captured.
+priv struct RsAliasMatch {
+    index: u64
+    capture: str
+}
+
+/// Exact patterns beat wildcards; among wildcards the longest prefix before `*` wins; ties keep
+/// the first alias in order.
+priv fn rs_best_alias(aliases: Vec<PathAlias>, spec: str) -> Option<RsAliasMatch> {
+    let best: Option<RsAliasMatch> = .None
+    let best_len: u64 = 0
+    for i in 0..aliases.len() {
+        let pat = aliases[i].pattern
+        let star = pat.find("*") catch { NotFound => {
+            if pat == spec { return .Some(RsAliasMatch { index: i, capture: "" }) }
+            continue
+        } }
+        let pre = rs_cut(pat, 0, star)
+        let suf = rs_cut(pat, star + 1, pat.len())
+        if spec.len() < pre.len() + suf.len() || !spec.starts_with(pre) || !spec.ends_with(suf) { continue }
+        if best.is_none() || pre.len() > best_len {
+            best = .Some(RsAliasMatch { index: i, capture: rs_cut(spec, pre.len(), spec.len() - suf.len()) })
+            best_len = pre.len()
+        }
+    }
+    best
+}
+
+/// Replaces the first `*` in `target` with `capture`.
+priv fn rs_substitute(target: str, capture: str) -> str {
+    let star = target.find("*") catch { NotFound => return target.clone() }
+    "${target[0..star]}$capture${target[star + 1..target.len()]}"
+}
+
+/// Probes `base` (a normalized repo-relative path) against the file set. The file group (exact
+/// path, `base`+extension, TS ESM `.js`->`.ts` mapping) is tried before the directory index
+/// group; several hits inside one group make the result Ambiguous.
+priv fn rs_probe(cfg: ResolverConfig, base: str) -> Option<Resolved> {
+    let group: Vec<str> = []
+    let last = base.split("/")
+    if last[last.len() - 1].contains(".") { group.push(base.clone()) }
+    for e in RS_EXTS { group.push("$base$e") }
+    for m in rs_esm_mapped(base) { group.push(m.clone()) }
+    if rs_pick(cfg, group) is .Some(r) { return .Some(r) }
+    let idx: Vec<str> = [join_path(base, "index$e") for e in RS_EXTS]
+    rs_pick(cfg, idx)
+}
+
+/// TypeScript ESM output-extension mapping: `x.js` may be written for `x.ts`.
+priv fn rs_esm_mapped(base: str) -> Vec<str> {
+    let pairs: Vec<(str, Vec<str>)> = [(".js", [".ts", ".tsx", ".d.ts"]), (".jsx", [".tsx"]), (".mjs", [".mts"]), (".cjs", [".cts"])]
+    for p in pairs {
+        if base.ends_with(p.0) {
+            let stem = rs_cut(base, 0, base.len() - p.0.len())
+            return ["$stem$e" for e in p.1]
+        }
+    }
+    []
+}
+
+priv fn rs_pick(cfg: ResolverConfig, group: Vec<str>) -> Option<Resolved> {
+    let hits: Vec<str> = []
+    for c in group {
+        if cfg.files.contains(c) && !hits.contains(c) { hits.push(c.clone()) }
+    }
+    if hits.is_empty() { return .None }
+    if hits.len() == 1 { return .Some(Resolved { status: .Resolved, target: hits[0].clone() }) }
+    .Some(Resolved { status: .Ambiguous, target: hits[0].clone(), candidates: hits })
+}
+
+/// Owned copy of bytes `a..b` of `s` (both on char boundaries).
+priv fn rs_cut(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}

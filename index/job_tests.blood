@@ -1,0 +1,118 @@
+namespace bloodgraph.index
+
+priv fn ix_t_copy_sample(dst: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = "examples/sample-typescript-app"
+    let s = scan(src, ScanOptions { respect_gitignore: false })
+    let paths: Vec<str> = [f.path.clone() for f in s.files]
+    for p in s.extra_files { paths.push(p.clone()) }
+    paths.push("bloodgraph.yaml")
+    for p in paths {
+        let to = std.path.join(dst, p)
+        std.sys.Fs.make_dir_all(bloodgraph.dir_of(to))?
+        std.sys.write_text(to, std.sys.Fs.read_text(std.path.join(src, p))?)?
+    }
+    paths.len()
+}
+
+priv fn ix_t_edges(g: bloodgraph.Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in g.edges {
+        out.push("${g.nodes[e.from].key}>${g.nodes[e.to].key}>${bloodgraph.EdgeKind.label(e.kind)}>${bloodgraph.Resolution.label(e.status)}>${e.detail}>${e.loc.line}")
+    }
+    out.sort()
+    out
+}
+
+priv fn ix_t_keys(g: bloodgraph.Graph) -> Vec<str> {
+    let out: Vec<str> = [n.key.clone() for n in g.nodes]
+    out.sort()
+    out
+}
+
+test "index: the sample repository indexes with the intended dependencies" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bgjob")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.join("repo")?
+        let _ = ix_t_copy_sample(root)?
+        let r = provide { sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } { index_repo(root, IndexOptions {})? }
+        let g = r.graph
+        assert g.problems().is_empty()
+        assert r.stats.parsed == r.scan.files.len() && r.stats.reused == 0
+        assert r.project.cfg.aliases.len() == 2
+        let oc = g.file("src/controllers/orderController.ts") ?? 0
+        let deps = [g.nodes[t].key.clone() for t in g.targets(oc, bloodgraph.DEP_EDGES)]
+        assert deps.contains("file:src/services/orders/orderService.ts")
+        assert deps.contains("file:src/database/repository.ts")
+        assert deps.contains("file:src/shared/money.ts")
+        assert deps.contains("file:src/reports/salesReport.ts")
+        assert deps.contains("ext:express")
+        let us = g.file("src/services/users/userService.ts") ?? 0
+        let udeps = [g.nodes[t].key.clone() for t in g.targets(us, bloodgraph.DEP_EDGES)]
+        assert udeps.contains("file:src/database/index.ts")
+        let cyc = bloodgraph.cycles(g, bloodgraph.DEP_EDGES)
+        assert cyc.len() == 1
+        let members = [g.nodes[n].path.clone() for n in cyc[0]]
+        assert members.contains("src/services/orders/orderService.ts") && members.contains("src/services/payments/paymentService.ts")
+        assert g.find("unresolved:src/services/payments/paymentService.ts|../../config/flags") is .Some(_)
+        let rules = bloodgraph.parse_rules(std.sys.Fs.read_text(std.path.join(root, "bloodgraph.yaml"))?)?
+        let vs = bloodgraph.validate(g, rules)
+        let forbidden: Vec<bloodgraph.Violation> = [v.clone() for v in vs if v.rule == "Controllers must not access database directly"]
+        assert forbidden.len() == 1
+        assert g.nodes[forbidden[0].to].path == "src/database/repository.ts"
+        let imp = bloodgraph.analyze_impact(g, ["src/shared/money.ts"])
+        let affected: Vec<str> = [g.nodes[n].path.clone() for n in imp.direct]
+        assert affected.contains("src/controllers/orderController.ts") && affected.contains("src/services/orders/orderService.ts")
+        assert !imp.transitive.is_empty()
+    }
+}
+
+test "index: incremental runs equal a full rebuild, reuse unchanged facts and survive renames" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bginc")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.join("repo")?
+        let _ = ix_t_copy_sample(root)?
+        let dbp = td.join("index.db")?
+        provide { sql.sqlite.Open(dbp, .{}), std.tasks.Tasks = std.tasks.PoolTasks } {
+            let first = index_repo(root, IndexOptions {})?
+            let again = index_repo(root, IndexOptions {})?
+            assert again.stats.parsed == 0 && again.stats.reused == first.scan.files.len()
+            assert ix_t_edges(again.graph) == ix_t_edges(first.graph)
+            std.sys.write_text(std.path.join(root, "src/shared/logger.ts"), "export const logger = { info: (m: string) => m };\nimport { Money } from \"./money\";\n")?
+            std.sys.Fs.rename(std.path.join(root, "src/reports/salesReport.ts"), std.path.join(root, "src/reports/sales.ts"))?
+            let inc = index_repo(root, IndexOptions {})?
+            assert inc.stats.parsed == 1 && inc.stats.removed == 1
+            let renamed: Vec<FileChange> = [c.clone() for c in inc.changes if c.kind == .Renamed]
+            assert renamed.len() == 1 && renamed[0].path == "src/reports/sales.ts"
+            let full = provide { sql.sqlite.Memory } { index_repo(root, IndexOptions { full: true })? }
+            assert ix_t_keys(inc.graph) == ix_t_keys(full.graph)
+            assert ix_t_edges(inc.graph) == ix_t_edges(full.graph)
+            let stored = load_graph()?
+            assert ix_t_edges(stored) == ix_t_edges(full.graph)
+            assert inc.graph.find("unresolved:src/controllers/orderController.ts|../reports/salesReport") is .Some(_)
+        }
+    }
+}
+
+test "index: an interrupted run forces a full rebuild and a cancelled run keeps the old index" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bgint")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.join("repo")?
+        let _ = ix_t_copy_sample(root)?
+        provide { sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let first = index_repo(root, IndexOptions {})?
+            let j = IndexJob.start(root, IndexOptions { chunk: 3 }, 1)?
+            assert !j.step()
+            j.cancel(2)?
+            assert ix_t_edges(load_graph()?) == ix_t_edges(first.graph)
+            let k = IndexJob.start(root, IndexOptions {}, 3)?
+            let _ = k.step()
+            // k is abandoned without finish or cancel: simulates a crash.
+            let rec = index_repo(root, IndexOptions {})?
+            assert rec.stats.recovered && rec.stats.parsed == first.scan.files.len()
+            assert ix_t_edges(rec.graph) == ix_t_edges(first.graph)
+        }
+    }
+}

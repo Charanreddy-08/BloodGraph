@@ -1,0 +1,119 @@
+/// Global search over graph nodes: files, symbols, externals and modules, ranked exact match,
+/// then prefix match, then fuzzy score.
+namespace bloodgraph
+
+/// One search result. `score` is higher for better matches: exact label matches carry
+/// `RU_EXACT_BONUS`, prefix matches `RU_PREFIX_BONUS`, plus the fuzzy score of the label.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub node: u64
+    pub score: i64
+    pub kind: NodeKind
+    pub label: str
+    pub detail: str
+}
+
+/// Narrows a query: `kinds` empty means every searchable kind; `limit` 0 means no limit.
+@derive(Eq, Show)
+pub struct SearchFilter {
+    pub kinds: Vec<NodeKind> = []
+    pub limit: u64 = 50
+}
+
+priv struct RuEntry {
+    node: u64
+    kind: NodeKind
+    label: str
+    lower: str
+    detail: str
+}
+
+/// Search entries built once from a graph, plus reusable fuzzy-matcher scratch space.
+pub struct SearchIndex {
+    priv entries: Vec<RuEntry>
+    priv matcher: fuzzy.Matcher
+}
+
+priv const RU_EXACT_BONUS: i64 = 2_000_000
+priv const RU_PREFIX_BONUS: i64 = 1_000_000
+priv const RU_FUZZY_CAP: i64 = 499_999
+
+priv fn ru_searchable(k: NodeKind) -> bool {
+    match k {
+        .Repository | .Directory | .Unresolved => false
+        _ => true
+    }
+}
+
+/// Indexes every node except Repository, Directory and Unresolved. Labels: files use their path,
+/// everything else its name. Details: symbols `path:line` (or just the path when the line is
+/// unknown), files their language, modules and services their path, externals "external".
+pub fn SearchIndex.build(g: Graph) -> SearchIndex {
+    let entries: Vec<RuEntry> = []
+    for n in g.nodes {
+        if !ru_searchable(n.kind) { continue }
+        let label = if n.kind == .File { n.path.clone() } else { n.name.clone() }
+        if label.is_empty() { continue }
+        let detail = match n.kind {
+            .File => n.lang.clone()
+            .External => "external"
+            .Module | .Service => n.path.clone()
+            _ => if n.loc.line > 0u32 { "${n.path}:${n.loc.line}" } else { n.path.clone() }
+        }
+        entries.push(RuEntry { node: n.id, kind: n.kind, lower: std.text.ascii_lower_str(label), label, detail })
+    }
+    SearchIndex { entries, matcher: fuzzy.Matcher.new(.Smart) }
+}
+
+/// Ranks entries against `q` (trimmed; empty gives `[]`). Exact case-insensitive label matches
+/// come first, then case-insensitive prefix matches, then other labels the fuzzy matcher accepts
+/// (smart case: case-insensitive unless `q` has an upper-case letter); within a tier by fuzzy
+/// score, then label, then node id. Case-insensitivity for exact/prefix is ASCII only.
+pub fn SearchIndex.query(mut ix: SearchIndex, q: str, f: SearchFilter) -> Vec<SearchHit> {
+    let needle = q.trim()
+    if needle.is_empty() { return [] }
+    let lq = std.text.ascii_lower_str(needle)
+    let hits: Vec<SearchHit> = []
+    for i in 0..ix.entries.len() {
+        let kind = ix.entries[i].kind
+        if !f.kinds.is_empty() && !f.kinds.contains(kind) { continue }
+        let label = ix.entries[i].label.clone()
+        let fz = ix.matcher.score_only(needle, label)
+        let lower = ix.entries[i].lower.clone()
+        let bonus: i64 = if lower == lq { RU_EXACT_BONUS } else if lower.starts_with(lq) { RU_PREFIX_BONUS } else { 0 }
+        if bonus == 0 && fz.is_none() { continue }
+        // Clamped so the fuzzy part can never lift a hit into a higher tier (scores are normally
+        // a few thousand; the greedy path for huge needles is not bounded).
+        let score = bonus + std.num.clamp(fz ?? 0, -RU_FUZZY_CAP, RU_FUZZY_CAP)
+        hits.push(SearchHit { node: ix.entries[i].node, score, kind, label, detail: ix.entries[i].detail.clone() })
+    }
+    hits.sort_by { a, b =>
+        match b.score.cmp(a.score) {
+            .Equal => match a.label.cmp(b.label) {
+                .Equal => a.node.cmp(b.node)
+                o => o
+            }
+            o => o
+        }
+    }
+    if f.limit > 0 && hits.len() > f.limit { hits.truncate(f.limit) }
+    hits
+}
+
+/// Maps a CLI `--kind` word to a node kind: file, function, class, interface, type, method,
+/// constant, enum, module, external.
+pub fn search_kinds_of(word: str) -> Option<NodeKind> {
+    match word {
+        "file" => .Some(.File)
+        "function" => .Some(.Function)
+        "class" => .Some(.Class)
+        "interface" => .Some(.Interface)
+        "type" => .Some(.TypeAlias)
+        "method" => .Some(.Method)
+        "constant" => .Some(.Constant)
+        "enum" => .Some(.Enum)
+        "module" => .Some(.Module)
+        "external" => .Some(.External)
+        _ => .None
+    }
+}

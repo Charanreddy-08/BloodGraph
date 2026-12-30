@@ -1,0 +1,137 @@
+/// Graph exports: JSON, Graphviz DOT and Mermaid flowcharts.
+namespace bloodgraph
+
+@derive(Eq, Show, std.Json)
+priv struct RuJsonNode {
+    id: u64
+    kind: str
+    key: str
+    name: str
+    path: str
+    line: u32
+    col: u32
+    lang: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RuJsonEdge {
+    from: u64
+    to: u64
+    kind: str
+    status: str
+    line: u32
+    col: u32
+    detail: str
+    type_only: bool
+    dynamic: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RuJsonGraph {
+    format: str
+    nodes: Vec<RuJsonNode>
+    edges: Vec<RuJsonEdge>
+}
+
+/// The whole graph as `{"format":"bloodgraph-graph/1","nodes":[...],"edges":[...]}`. Nodes carry
+/// id, kind, key, name, path, line, col, lang; edges from, to, kind, status, line, col, detail,
+/// type_only, dynamic. Kinds and statuses use `NodeKind.label`, `EdgeKind.label` and
+/// `Resolution.label`. Nodes in id order, edges in insertion order.
+pub fn export_json(g: Graph) -> str {
+    let nodes: Vec<RuJsonNode> = []
+    for n in g.nodes {
+        nodes.push(RuJsonNode { id: n.id, kind: n.kind.label(), key: n.key.clone(), name: n.name.clone(), path: n.path.clone(), line: n.loc.line, col: n.loc.col, lang: n.lang.clone() })
+    }
+    let edges: Vec<RuJsonEdge> = []
+    for e in g.edges {
+        edges.push(RuJsonEdge { from: e.from, to: e.to, kind: e.kind.label(), status: e.status.label(), line: e.loc.line, col: e.loc.col, detail: e.detail.clone(), type_only: e.type_only, dynamic: e.dynamic })
+    }
+    std.json.encode(RuJsonGraph { format: "bloodgraph-graph/1", nodes, edges })
+}
+
+/// Nodes and edges an export includes: everything, or with `file_level` only File, External and
+/// Unresolved nodes and dependency edges between them.
+priv fn ru_export_nodes(g: Graph, file_level: bool) -> Vec<bool> {
+    [!file_level || n.kind == .File || n.kind == .External || n.kind == .Unresolved for n in g.nodes]
+}
+
+priv fn ru_export_edge(g: Graph, keep: Vec<bool>, e: Edge, file_level: bool) -> bool {
+    keep[e.from] && keep[e.to] && (!file_level || (kind_bit(e.kind) & DEP_EDGES) != 0u32)
+}
+
+/// DOT string literal body: backslash and quote escaped, newlines as `\n`, carriage returns dropped.
+priv fn ru_dot_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "\\n")
+}
+
+/// Graphviz `digraph`. Node ids are `n<id>`; labels are file paths for files and names
+/// otherwise. Externals are gray filled boxes, unresolved specifiers dashed red; type-only edges
+/// are dashed and dynamic imports dotted. With `file_level`, only File/External/Unresolved nodes
+/// and dependency edges appear and edges are unlabelled; otherwise edges are labelled by kind.
+/// Output order follows node ids and edge insertion order, so it is deterministic.
+pub fn export_dot(g: Graph, file_level: bool) -> str {
+    let keep = ru_export_nodes(g, file_level)
+    let out = "digraph bloodgraph {\n  rankdir=LR;\n  node [shape=box, fontname=\"Helvetica\"];\n"
+    for n in g.nodes {
+        if !keep[n.id] { continue }
+        let style = match n.kind {
+            .External => ", style=filled, fillcolor=\"#e5e5e5\", color=gray"
+            .Unresolved => ", style=dashed, color=red, fontcolor=red"
+            _ => ""
+        }
+        out.push("  n${n.id} [label=\"${ru_dot_escape(ru_label(g, n.id))}\"$style];\n")
+    }
+    for e in g.edges {
+        if !ru_export_edge(g, keep, e, file_level) { continue }
+        let attrs: Vec<str> = []
+        if !file_level { attrs.push("label=\"${e.kind.label()}\"") }
+        if e.dynamic { attrs.push("style=dotted") } else if e.type_only { attrs.push("style=dashed") }
+        let tail = if attrs.is_empty() { "" } else { " [${std.text.join(attrs, ", ")}]" }
+        out.push("  n${e.from} -> n${e.to}$tail;\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Mermaid label body: `"` as `#quot;`, `#` as `#35;` (so labels never form entity codes),
+/// backslash as `#92;` (a trailing `\` would otherwise escape the closing quote), newlines as spaces.
+priv fn ru_mermaid_escape(s: str) -> str {
+    s.replace("#", "#35;").replace("\\", "#92;").replace("\"", "#quot;").replace("\r", "").replace("\n", " ")
+}
+
+/// Mermaid node budget: most renderers (including pkg/mermaid's default limits) refuse more.
+priv const RU_MERMAID_MAX_NODES: u64 = 400
+
+/// Mermaid `flowchart LR` with nodes `n<id>["label"]`, externals and unresolved nodes tagged
+/// with the `external` / `unresolved` classes, type-only and dynamic edges drawn dotted and
+/// labelled `type` / `dynamic`, other edges labelled by kind unless `file_level` (same node and
+/// edge selection as [[export_dot]]). More than 400 nodes adds a leading `%% warning:` comment.
+pub fn export_mermaid(g: Graph, file_level: bool) -> str {
+    let keep = ru_export_nodes(g, file_level)
+    let count: u64 = 0
+    for k in keep {
+        if k { count += 1 }
+    }
+    let out = ""
+    if count > RU_MERMAID_MAX_NODES {
+        out.push("%% warning: $count nodes; Mermaid renderers usually refuse more than $RU_MERMAID_MAX_NODES, use the file-level or DOT export\n")
+    }
+    out.push("flowchart LR\n")
+    for n in g.nodes {
+        if !keep[n.id] { continue }
+        let cls = match n.kind {
+            .External => ":::external"
+            .Unresolved => ":::unresolved"
+            _ => ""
+        }
+        out.push("  n${n.id}[\"${ru_mermaid_escape(ru_label(g, n.id))}\"]$cls\n")
+    }
+    for e in g.edges {
+        if !ru_export_edge(g, keep, e, file_level) { continue }
+        let arrow = if e.dynamic { " -.->|dynamic| " } else if e.type_only { " -.->|type| " } else if file_level { " --> " } else { " -->|${e.kind.label()}| " }
+        out.push("  n${e.from}${arrow}n${e.to}\n")
+    }
+    out.push("  classDef external fill:#eeeeee,stroke:#999999,color:#333333\n")
+    out.push("  classDef unresolved fill:#ffeeee,stroke:#cc0000,color:#cc0000,stroke-dasharray:4\n")
+    out
+}

@@ -1,0 +1,56 @@
+/// Change-impact analysis: which files may be affected when some files change, following reverse
+/// file dependency edges (who imports the changed files, transitively). Static and conservative:
+/// it reports potential dependency impact, not guaranteed runtime breakage.
+namespace bloodgraph
+
+/// How `target` is reached: `path` runs from a changed file to `target`, each step an importer of
+/// the previous file.
+@derive(Eq, Show)
+pub struct ImpactPath {
+    pub target: u64
+    pub path: Vec<u64>
+}
+
+/// Result of `analyze_impact`.
+@derive(Eq, Show)
+pub struct Impact {
+    /// File nodes of the changed paths, deduplicated, ascending.
+    pub changed: Vec<u64>
+    /// Changed paths without a File node (deleted, renamed or non-source), deduplicated, sorted.
+    pub missing: Vec<str>
+    /// Files importing a changed file directly, ascending.
+    pub direct: Vec<u64>
+    /// Files reached in two or more hops, ascending.
+    pub transitive: Vec<u64>
+    /// One shortest path per affected file, ascending by target.
+    pub paths: Vec<ImpactPath>
+}
+
+/// Impact of changing `changed_paths` (repository-relative). Multi-source BFS over reverse
+/// `DEP_EDGES` restricted to File nodes; cycles terminate because each file is visited once.
+pub fn analyze_impact(g: Graph, changed_paths: Vec<str>) -> Impact {
+    let changed: Vec<u64> = []
+    let missing: Vec<str> = []
+    for p in changed_paths {
+        if g.file(p) is .Some(id) { changed.push(id) } else { missing.push(p.clone()) }
+    }
+    changed.sort()
+    changed.dedup()
+    missing.sort()
+    missing.dedup()
+    let reach = al_bfs_in(g, changed, DEP_EDGES, true, 0, al_member_set(g, file_nodes(g)))
+    let direct: Vec<u64> = []
+    let transitive: Vec<u64> = []
+    for r in reach {
+        if r.depth == 1 { direct.push(r.node) }
+        if r.depth >= 2 { transitive.push(r.node) }
+    }
+    direct.sort()
+    transitive.sort()
+    let affected = direct.clone()
+    affected.append_copy(transitive)
+    affected.sort()
+    let via = al_via_map(reach)
+    let paths = [ImpactPath { target: t, path: al_path_via(via, t) } for t in affected]
+    Impact { changed, missing, direct, transitive, paths }
+}

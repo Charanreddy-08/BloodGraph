@@ -1,0 +1,533 @@
+/// Architecture rules: parsing `bloodgraph.yaml`, glob matching and validating the file-level
+/// dependency graph, plus JSON and Markdown violation reports.
+namespace bloodgraph
+
+/// How serious a rule violation is.
+@derive(Copy, Eq, Hash, Show)
+pub enum Severity { Error, Warning, Info }
+
+/// Lower-case name as written in `bloodgraph.yaml`: `error`, `warning` or `info`.
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+        .Info => "info"
+    }
+}
+
+/// One architecture rule. `from`, `forbidden` and `allowed` hold path globs (see [[glob_match]]);
+/// an empty `from` selects every file. A rule needs at least one check: `forbidden`, `allowed`,
+/// `circular_dependencies`, `max_depth`, `max_fan_out` or `max_fan_in`.
+@derive(Eq, Show)
+pub struct Rule {
+    pub name: str
+    pub severity: Severity = .Error
+    pub from: Vec<str> = []
+    pub forbidden: Vec<str> = []
+    pub allowed: Vec<str> = []
+    /// `false` reports every dependency cycle; `true` or absent allows them.
+    pub circular_dependencies: Option<bool> = .None
+    pub max_depth: Option<u64> = .None
+    pub max_fan_out: Option<u64> = .None
+    pub max_fan_in: Option<u64> = .None
+    /// When false, `import type` edges (erased at runtime) are ignored by every check.
+    pub include_type_only: bool = true
+}
+
+/// A problem in a rules file: 1-based YAML line (best effort, see [[parse_rules]]) and message.
+@derive(Eq, Show)
+pub struct RuleError {
+    pub line: u64
+    pub msg: str
+}
+
+/// Parses a rules document: a top-level `rules:` list of mappings with keys `name`, `severity`
+/// (`error`/`warning`/`info`), `from`, `forbidden`, `allowed` (each a glob or a list of globs),
+/// `circular_dependencies`, `include_type_only` (booleans), `max_depth`, `max_fan_out` and
+/// `max_fan_in` (non-negative integers). An empty document or empty `rules:` gives `[]`.
+///
+/// Limitation: the YAML parser exposes no node positions, so lines for semantic errors are found
+/// by scanning the text for block-style rule items and keys. Flow-style rules (`rules: [{...}]`)
+/// report the `rules:` line instead. YAML syntax errors carry the parser's exact line.
+pub fn parse_rules(text: str) -> Vec<Rule> fails { RuleError } {
+    let d = try { yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false })? } catch {
+        yaml.Error { line, msg, .. } => fail RuleError { line, msg: "invalid YAML: $msg" }
+    }
+    let .Some(root) = d.root_id() else { return [] }
+    if d.is_null(root) { return [] }
+    let lines = text.lines()
+    if d.kind(root) != .Map { fail RuleError { line: 1, msg: "expected a mapping with a top-level 'rules:' list" } }
+    let rules_val: Option<yaml.NodeId> = .None
+    for (k, v) in ru_pairs(d, root) {
+        if k != "rules" {
+            fail RuleError { line: ru_top_key_line(lines, k), msg: "unknown top-level key '$k' (expected 'rules')" }
+        }
+        rules_val = .Some(v)
+    }
+    let .Some(seq) = rules_val else { fail RuleError { line: 1, msg: "missing top-level 'rules:' list" } }
+    let rules_line = ru_top_key_line(lines, "rules")
+    if d.is_null(seq) { return [] }
+    if d.kind(seq) != .Seq { fail RuleError { line: rules_line, msg: "'rules' must be a list of rule mappings" } }
+    let starts = ru_item_starts(lines, rules_line)
+    let count = d.child_count(seq)
+    let out: Vec<Rule> = []
+    for i in 0..count {
+        let .Some(item) = d.at(seq, i) else { break }
+        // Block-style items map to their own line range; otherwise fall back to the `rules:` line.
+        let lo = if starts.len() == count { starts[i] - 1 } else { rules_line - 1 }
+        let hi = if starts.len() == count && i + 1 < count { starts[i + 1] - 1 } else { lines.len() }
+        out.push(ru_parse_rule(d, item, i + 1, lines, lo, hi)?)
+    }
+    out
+}
+
+/// Key/value pairs of a YAML mapping in document order; non-string keys become "".
+priv fn ru_pairs(d: yaml.Doc, map: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    let n = d.pair_count(map)
+    for i in 0..n {
+        let .Some(k) = d.at(map, 2 * i) else { break }
+        let .Some(v) = d.at(map, 2 * i + 1) else { break }
+        out.push((d.as_str(k) ?? "", d.resolve(v) ?? v))
+    }
+    out
+}
+
+priv fn ru_parse_rule(d: yaml.Doc, item: yaml.NodeId, num: u64, lines: Vec<str>, lo: u64, hi: u64) -> Rule fails { RuleError } {
+    let at = lo + 1
+    if d.kind(item) != .Map { fail RuleError { line: at, msg: "rule #$num must be a mapping with at least a 'name'" } }
+    let r = Rule { name: "" }
+    let has_name = false
+    for (k, v) in ru_pairs(d, item) {
+        let line = ru_key_line(lines, lo, hi, k)
+        match k {
+            "name" => {
+                let s = (d.as_str(v) ?? "").trim()
+                if d.kind(v) != .Scalar || d.is_null(v) || s.is_empty() { fail RuleError { line, msg: "rule #$num: 'name' must be a non-empty string" } }
+                r.name = s
+                has_name = true
+            }
+            "severity" => {
+                r.severity = match std.text.ascii_lower_str((d.as_str(v) ?? "").trim()) {
+                    "error" => .Error
+                    "warning" => .Warning
+                    "info" => .Info
+                    _ => fail RuleError { line, msg: "rule #$num: 'severity' must be error, warning or info" }
+                }
+            }
+            "from" => { r.from = ru_globs(d, v, num, k, line)? }
+            "forbidden" => { r.forbidden = ru_globs(d, v, num, k, line)? }
+            "allowed" => { r.allowed = ru_globs(d, v, num, k, line)? }
+            "circular_dependencies" => { r.circular_dependencies = .Some(ru_bool(d, v, num, k, line)?) }
+            "include_type_only" => { r.include_type_only = ru_bool(d, v, num, k, line)? }
+            "max_depth" => { r.max_depth = .Some(ru_count(d, v, num, k, line)?) }
+            "max_fan_out" => { r.max_fan_out = .Some(ru_count(d, v, num, k, line)?) }
+            "max_fan_in" => { r.max_fan_in = .Some(ru_count(d, v, num, k, line)?) }
+            _ => fail RuleError { line, msg: "rule #$num: unknown key '$k' (expected name, severity, from, forbidden, allowed, circular_dependencies, max_depth, max_fan_out, max_fan_in or include_type_only)" }
+        }
+    }
+    if !has_name { fail RuleError { line: at, msg: "rule #$num has no 'name'" } }
+    let checks = !r.forbidden.is_empty() || !r.allowed.is_empty() || r.circular_dependencies.is_some()
+        || r.max_depth.is_some() || r.max_fan_out.is_some() || r.max_fan_in.is_some()
+    if !checks {
+        fail RuleError { line: at, msg: "rule '${r.name}' has no checks: add forbidden, allowed, circular_dependencies, max_depth, max_fan_out or max_fan_in" }
+    }
+    r
+}
+
+/// A glob string or a list of glob strings.
+priv fn ru_globs(d: yaml.Doc, v: yaml.NodeId, num: u64, key: str, line: u64) -> Vec<str> fails { RuleError } {
+    let items: Vec<yaml.NodeId> = []
+    if d.kind(v) == .Seq {
+        for i in 0..d.child_count(v) {
+            if d.at(v, i) is .Some(x) { items.push(d.resolve(x) ?? x) }
+        }
+        if items.is_empty() { fail RuleError { line, msg: "rule #$num: '$key' is an empty list" } }
+    } else {
+        items.push(v)
+    }
+    let out: Vec<str> = []
+    for x in items {
+        let s = (d.as_str(x) ?? "").trim()
+        if d.kind(x) != .Scalar || d.is_null(x) || s.is_empty() {
+            fail RuleError { line, msg: "rule #$num: '$key' must be a path glob or a list of path globs" }
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn ru_bool(d: yaml.Doc, v: yaml.NodeId, num: u64, key: str, line: u64) -> bool fails { RuleError } {
+    let .Some(b) = d.as_bool(v) else { fail RuleError { line, msg: "rule #$num: '$key' must be true or false" } }
+    b
+}
+
+priv fn ru_count(d: yaml.Doc, v: yaml.NodeId, num: u64, key: str, line: u64) -> u64 fails { RuleError } {
+    let .Some(n) = d.as_u64(v) else { fail RuleError { line, msg: "rule #$num: '$key' must be a non-negative integer" } }
+    n
+}
+
+priv fn ru_indent(l: str) -> u64 {
+    let i: u64 = 0
+    while i < l.len() && l.byte(i) == ' ' { i += 1 }
+    i
+}
+
+/// 1-based line of the first line in `[lo, hi)` (0-based) whose content, after any `- `
+/// markers, starts with `key:`; `lo + 1` when not found.
+priv fn ru_key_line(lines: Vec<str>, lo: u64, hi: u64, key: str) -> u64 {
+    for i in lo..std.num.min(hi, lines.len()) {
+        let t = lines[i].trim()
+        while t.starts_with("- ") { t = t[2..t.len()].trim() }
+        if t.starts_with("$key:") || t.starts_with("\"$key\":") || t.starts_with("'$key':") { return i + 1 }
+    }
+    lo + 1
+}
+
+/// 1-based line of the first unindented `key:` line; 1 when not found.
+priv fn ru_top_key_line(lines: Vec<str>, key: str) -> u64 {
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if ru_indent(l) == 0 && (l.starts_with("$key:") || l.starts_with("\"$key\":") || l.starts_with("'$key':")) { return i + 1 }
+    }
+    1
+}
+
+/// 1-based start lines of the block-sequence items under the `rules:` key at `rules_line`.
+priv fn ru_item_starts(lines: Vec<str>, rules_line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let indent = std.u64.MAX
+    for i in rules_line..lines.len() {
+        let l = lines[i]
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let ind = ru_indent(l)
+        let dash = t == "-" || t.starts_with("- ")
+        if ind == 0 && !dash { break }
+        if dash && indent == std.u64.MAX { indent = ind }
+        if dash && ind == indent { out.push(i + 1) }
+    }
+    out
+}
+
+priv const RU_STAR: u32 = 42u32
+priv const RU_QMARK: u32 = 63u32
+
+/// Path glob match over `/`-separated segments: `**` (a whole segment) matches zero or more
+/// segments, `*` any run within one segment, `?` exactly one character. A pattern without glob
+/// characters matches the path itself or anything below it as a directory (`src/db` matches
+/// `src/db/x.ts` but not `src/dbx.ts`). Leading `./` and trailing `/` in the pattern are ignored;
+/// an empty pattern matches nothing. Greedy matching with one backtrack point per level, so the
+/// cost is O(len(pattern) * len(path)), never exponential.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let a: u64 = 0
+    while a + 1 < pattern.len() && pattern.byte(a) == '.' && pattern.byte(a + 1) == '/' { a += 2 }
+    let b = pattern.len()
+    while b > a && pattern.byte(b - 1) == '/' { b -= 1 }
+    if a >= b { return false }
+    let pat: str = pattern[a..b].clone()
+    if !pat.contains("*") && !pat.contains("?") { return path == pat || path.starts_with("$pat/") }
+    let ps = pat.split("/")
+    let ss = path.split("/")
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let mark: u64 = 0
+    while j < ss.len() {
+        if i < ps.len() && ps[i] == "**" {
+            star = i
+            mark = j
+            i += 1
+        } else if i < ps.len() && ru_seg_match(ps[i], ss[j]) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX {
+            mark += 1
+            j = mark
+            i = star + 1
+        } else {
+            return false
+        }
+    }
+    while i < ps.len() && ps[i] == "**" { i += 1 }
+    i == ps.len()
+}
+
+priv fn ru_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// One segment against one segment pattern with `*` and `?` (same greedy scheme as segments).
+priv fn ru_seg_match(pattern: str, seg: str) -> bool {
+    let p = ru_chars(pattern)
+    let s = ru_chars(seg)
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let mark: u64 = 0
+    while j < s.len() {
+        if i < p.len() && p[i] == RU_STAR {
+            star = i
+            mark = j
+            i += 1
+        } else if i < p.len() && (p[i] == RU_QMARK || p[i] == s[j]) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX {
+            mark += 1
+            j = mark
+            i = star + 1
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == RU_STAR { i += 1 }
+    i == p.len()
+}
+
+priv fn ru_any(globs: Vec<str>, path: str) -> bool {
+    for gl in globs {
+        if glob_match(gl, path) { return true }
+    }
+    false
+}
+
+/// One broken rule. For edge checks `from`/`to` are the importing and imported files and `loc`
+/// is the import's location; for cycles `from == to` is the first member and `path` the cycle;
+/// for depth and fan checks `from == to` is the offending file and `path` is `[file]`.
+@derive(Eq, Show)
+pub struct Violation {
+    pub rule: str
+    pub severity: Severity
+    pub from: u64
+    pub to: u64
+    pub loc: Loc
+    pub detail: str
+    pub path: Vec<u64>
+}
+
+/// Repository path for files, otherwise the name (or key when the name is empty).
+priv fn ru_label(g: Graph, id: u64) -> str {
+    if id >= g.nodes.len() { return "#$id" }
+    let n = g.nodes[id]
+    let s = if n.kind == .File && !n.path.is_empty() { n.path.clone() } else { n.name.clone() }
+    if s.is_empty() { n.key.clone() } else { s }
+}
+
+/// Copy of `g` with the same node ids and only the edges the rules look at: dependency edges
+/// between two File nodes that resolved (or resolved ambiguously), minus type-only edges unless
+/// `with_types`.
+priv fn ru_file_graph(g: Graph, with_types: bool) -> Graph {
+    let fg = Graph.new()
+    for n in g.nodes { let _ = fg.add_node(n.kind, n.key, n.name, n.path) }
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) == 0u32 { continue }
+        if e.status != .Resolved && e.status != .Ambiguous { continue }
+        if e.type_only && !with_types { continue }
+        if g.nodes[e.from].kind != .File || g.nodes[e.to].kind != .File { continue }
+        let _ = fg.add_edge(e.clone())
+    }
+    fg
+}
+
+/// Checks `rules` against the file-level dependency graph (see [[Rule]]). Only dependency edges
+/// (imports, re-exports, depends-on) between File nodes with status Resolved or Ambiguous count;
+/// fan-in/fan-out and depth therefore count repository files only, never externals.
+///
+/// - `forbidden`: every edge from a `from` file to a `forbidden` file.
+/// - `allowed`: every edge from a `from` file to a file matching no `allowed` glob (and, when
+///   `from` is non-empty, no `from` glob either).
+/// - `circular_dependencies: false`: one violation per cycle (strongly connected component) with
+///   at least one member matching `from`; `loc` is the import closing the first hop.
+/// - `max_depth` / `max_fan_out` / `max_fan_in`: `from` files whose longest dependency chain,
+///   distinct imported files or distinct importing files exceed the limit.
+///
+/// Order: rule order, then source path, target path, line and column.
+pub fn validate(g: Graph, rules: Vec<Rule>) -> Vec<Violation> {
+    let full = ru_file_graph(g, true)
+    let runtime = ru_file_graph(g, false)
+    let out: Vec<Violation> = []
+    for r in rules {
+        let vs = if r.include_type_only { ru_check_rule(full, r) } else { ru_check_rule(runtime, r) }
+        vs.sort_by { a, b =>
+            match ru_label(g, a.from).cmp(ru_label(g, b.from)) {
+                .Equal => match ru_label(g, a.to).cmp(ru_label(g, b.to)) {
+                    .Equal => match a.loc.line.cmp(b.loc.line) {
+                        .Equal => a.loc.col.cmp(b.loc.col)
+                        o => o
+                    }
+                    o => o
+                }
+                o => o
+            }
+        }
+        out.append_move(move vs)
+    }
+    out
+}
+
+priv fn ru_edge_loc(fg: Graph, a: u64, b: u64) -> Loc {
+    for eid in fg.out_edges[a] {
+        if fg.edges[eid].to == b { return fg.edges[eid].loc }
+    }
+    Loc {}
+}
+
+priv fn ru_violation(r: Rule, from: u64, to: u64, loc: Loc, move detail: str, move path: Vec<u64>) -> Violation {
+    Violation { rule: r.name.clone(), severity: r.severity, from, to, loc, detail, path }
+}
+
+/// Rotates the closed cycle `p` (first == last) so it starts and ends at `start`, keeping the
+/// violation's `from`, `path[0]` and first-hop `loc` in the same file whatever node the
+/// algorithm started from. Returns `p` unchanged when `start` is not on it.
+priv fn ru_cycle_from(move p: Vec<u64>, start: u64) -> Vec<u64> {
+    if p.len() < 2 || p[0] == start { return p }
+    let n = p.len() - 1
+    let .Some(k) = p.find_index { x => x == start } else { return p }
+    let out: Vec<u64> = [p[(k + i) % n] for i in 0..n]
+    out.push(start)
+    out
+}
+
+priv fn ru_check_rule(fg: Graph, r: Rule) -> Vec<Violation> {
+    let out: Vec<Violation> = []
+    for e in fg.edges {
+        if e.from == e.to { continue }
+        let fp = ru_label(fg, e.from)
+        let tp = ru_label(fg, e.to)
+        if !r.from.is_empty() && !ru_any(r.from, fp) { continue }
+        if !r.forbidden.is_empty() && ru_any(r.forbidden, tp) {
+            out.push(ru_violation(r, e.from, e.to, e.loc, "$fp imports $tp", [e.from, e.to]))
+        }
+        let inside = !r.from.is_empty() && ru_any(r.from, tp)
+        if !r.allowed.is_empty() && !inside && !ru_any(r.allowed, tp) {
+            out.push(ru_violation(r, e.from, e.to, e.loc, "$fp imports $tp, which is not allowed", [e.from, e.to]))
+        }
+    }
+    if r.circular_dependencies == .Some(false) {
+        for comp in cycles(fg, DEP_EDGES) {
+            if !r.from.is_empty() && !(comp.any { c => ru_any(r.from, ru_label(fg, c)) }) { continue }
+            let p = ru_cycle_from(cycle_path(fg, comp, DEP_EDGES), comp[0])
+            if p.len() < 2 { continue }
+            let names: Vec<str> = [ru_label(fg, x) for x in p]
+            let loc = ru_edge_loc(fg, p[0], p[1])
+            out.push(ru_violation(r, comp[0], comp[0], loc, "dependency cycle: ${std.text.join(names, " -> ")}", p))
+        }
+    }
+    let files = file_nodes(fg)
+    let chosen: Vec<u64> = [f for f in files if r.from.is_empty() || ru_any(r.from, ru_label(fg, f))]
+    if r.max_depth is .Some(max) {
+        let depth = dep_depth(fg, DEP_EDGES, files)
+        for f in chosen {
+            if depth[f] > max {
+                out.push(ru_violation(r, f, f, Loc {}, "${ru_label(fg, f)} has dependency depth ${depth[f]} (max $max)", [f]))
+            }
+        }
+    }
+    if r.max_fan_out is .Some(max) {
+        for f in chosen {
+            let n = fan_out(fg, f, DEP_EDGES)
+            if n > max { out.push(ru_violation(r, f, f, Loc {}, "${ru_label(fg, f)} imports $n files (max $max)", [f])) }
+        }
+    }
+    if r.max_fan_in is .Some(max) {
+        for f in chosen {
+            let n = fan_in(fg, f, DEP_EDGES)
+            if n > max { out.push(ru_violation(r, f, f, Loc {}, "${ru_label(fg, f)} is imported by $n files (max $max)", [f])) }
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct RuJsonViolation {
+    rule: str
+    severity: str
+    from: u64
+    to: u64
+    from_path: str
+    to_path: str
+    line: u32
+    col: u32
+    detail: str
+    path: Vec<str>
+}
+
+@derive(Copy, std.Json)
+priv struct RuJsonCounts {
+    error: u64
+    warning: u64
+    info: u64
+}
+
+@derive(std.Json)
+priv struct RuJsonViolations {
+    format: str
+    summary: RuJsonCounts
+    violations: Vec<RuJsonViolation>
+}
+
+priv fn ru_counts(vs: Vec<Violation>) -> RuJsonCounts {
+    let c = RuJsonCounts { error: 0, warning: 0, info: 0 }
+    for v in vs {
+        match v.severity {
+            .Error => { c.error += 1 }
+            .Warning => { c.warning += 1 }
+            .Info => { c.info += 1 }
+        }
+    }
+    c
+}
+
+/// Violations as JSON: `{"format":"bloodgraph-violations/1","summary":{"error":n,"warning":n,
+/// "info":n},"violations":[{rule,severity,from,to,from_path,to_path,line,col,detail,path}]}`
+/// where `path` lists node labels (file paths).
+pub fn violations_json(g: Graph, vs: Vec<Violation>) -> str {
+    let items: Vec<RuJsonViolation> = []
+    for v in vs {
+        items.push(RuJsonViolation {
+            rule: v.rule.clone()
+            severity: v.severity.label()
+            from: v.from
+            to: v.to
+            from_path: ru_label(g, v.from)
+            to_path: ru_label(g, v.to)
+            line: v.loc.line
+            col: v.loc.col
+            detail: v.detail.clone()
+            path: [ru_label(g, x) for x in v.path]
+        })
+    }
+    std.json.encode(RuJsonViolations { format: "bloodgraph-violations/1", summary: ru_counts(vs), violations: items })
+}
+
+/// Escapes a Markdown table cell: `|` and backslash are escaped, newlines become spaces.
+priv fn ru_md_cell(s: str) -> str {
+    s.replace("\\", "\\\\").replace("|", "\\|").replace("\r", "").replace("\n", " ")
+}
+
+/// Markdown report: a heading, counts by severity and a table with one row per violation
+/// (rule | severity | source | target | location | path). Locations are `path:line:col`, or the
+/// bare path when the line is unknown.
+pub fn report_violations(g: Graph, vs: Vec<Violation>) -> str {
+    let c = ru_counts(vs)
+    let out = "# Architecture violations\n\n"
+    out.push("${vs.len()} violation(s): ${c.error} error, ${c.warning} warning, ${c.info} info\n")
+    if vs.is_empty() {
+        out.push("\nNo rule is violated.\n")
+        return out
+    }
+    out.push("\n| Rule | Severity | Source | Target | Location | Path |\n|---|---|---|---|---|---|\n")
+    for v in vs {
+        let src = ru_label(g, v.from)
+        let loc = if v.loc.line == 0u32 { src.clone() } else { "$src:${v.loc.line}:${v.loc.col}" }
+        let path = std.text.join([ru_label(g, x) for x in v.path], " -> ")
+        out.push("| ${ru_md_cell(v.rule)} | ${v.severity.label()} | ${ru_md_cell(src)} | ${ru_md_cell(ru_label(g, v.to))} | ${ru_md_cell(loc)} | ${ru_md_cell(path)} |\n")
+    }
+    out
+}

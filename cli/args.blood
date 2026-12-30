@@ -1,0 +1,108 @@
+/// Command-line grammar, derived with `@derive(cli.Command)`.
+namespace bloodgraph.cli
+
+pub const VERSION: str = "0.1.0"
+
+/// See your code. Understand its connections.
+@derive(cli.Command)
+@cli.Command(name: "bloodgraph", about: "BloodGraph: local-first code intelligence for JavaScript and TypeScript repositories", version: "0.1.0", after_help: "Every command refreshes the local index first (incremental; only changed files are parsed).\nThe index lives outside the repository: $$BLOODGRAPH_HOME, else $$XDG_CACHE_HOME/bloodgraph, else ~/.cache/bloodgraph.\nRepository code is only read, never executed.\n\nExit codes: 0 success; 1 the check failed (architecture violations at error severity, or cycles with --fail-on-cycles);\n2 usage error; 3 the repository, index or git could not be read.")
+pub struct Args {
+    @cli.Command(short: "C", help: "Repository root (default: current directory)")
+    pub root: Option<str>,
+    @cli.Command(help: "Output JSON instead of text")
+    pub json: bool,
+    @cli.Command(help: "Use the existing index without refreshing it")
+    pub no_refresh: bool,
+    pub cmd: bloodgraph.cli.Cmd,
+}
+
+@derive(cli.Command)
+pub enum Cmd {
+    @cli.Command(help: "Index (or incrementally re-index) a repository")
+    Index {
+        @cli.Command(positional: true, help: "Repository root (default: --root or the current directory)")
+        path: Option<str>,
+        @cli.Command(help: "Ignore the stored index and parse every file")
+        full: bool,
+    },
+    @cli.Command(help: "Open the desktop application on a repository")
+    Open {
+        @cli.Command(positional: true, help: "Repository root")
+        path: Option<str>,
+    },
+    @cli.Command(help: "Architecture metrics computed from the index")
+    Stats {
+        @cli.Command(positional: true, help: "Repository root")
+        path: Option<str>,
+    },
+    @cli.Command(help: "Fuzzy search files, symbols and external packages")
+    Search {
+        @cli.Command(positional: true, help: "Query (fzf syntax: 'exact ^prefix suffix$ !not)")
+        query: str,
+        @cli.Command(short: "k", help: "Only this kind: file, function, class, interface, type, method, constant, enum, module, external (repeatable)")
+        kind: Vec<str>,
+        @cli.Command(short: "n", help: "Maximum results", default: "20")
+        limit: u64,
+    },
+    @cli.Command(help: "Files a file depends on")
+    Deps {
+        @cli.Command(positional: true, help: "Repository-relative file path")
+        file: str,
+        @cli.Command(short: "t", help: "Include transitive dependencies")
+        transitive: bool,
+    },
+    @cli.Command(help: "Files that depend on a file")
+    Dependents {
+        @cli.Command(positional: true, help: "Repository-relative file path")
+        file: str,
+        @cli.Command(short: "t", help: "Include transitive dependents")
+        transitive: bool,
+    },
+    @cli.Command(help: "Shortest dependency path between two files")
+    Path {
+        @cli.Command(positional: true, help: "From file")
+        from: str,
+        @cli.Command(positional: true, help: "To file")
+        to: str,
+    },
+    @cli.Command(help: "Circular dependency groups between files")
+    Cycles {
+        @cli.Command(positional: true, help: "Repository root")
+        path: Option<str>,
+        @cli.Command(help: "Exit with code 1 when cycles exist")
+        fail_on_cycles: bool,
+    },
+    @cli.Command(help: "Potential static impact of changed files (git working tree, a git base, or explicit files)")
+    Impact {
+        @cli.Command(help: "Use uncommitted changes in the git working tree (default when no other source is given)")
+        working_tree: bool,
+        @cli.Command(help: "Compare against this git revision (branch, tag or commit)")
+        base: Option<str>,
+        @cli.Command(help: "With --base: compare base..head instead of base..working tree")
+        head: Option<str>,
+        @cli.Command(short: "f", help: "Explicit changed file (repeatable); skips git")
+        file: Vec<str>,
+        @cli.Command(help: "Write a Markdown report instead of text")
+        markdown: bool,
+    },
+    @cli.Command(help: "Check architecture rules (bloodgraph.yaml); exit 1 when error-severity rules fail")
+    Validate {
+        @cli.Command(positional: true, help: "Repository root")
+        path: Option<str>,
+        @cli.Command(short: "r", help: "Rules file (default: <root>/bloodgraph.yaml)")
+        rules: Option<str>,
+        @cli.Command(help: "Write a Markdown report instead of text")
+        markdown: bool,
+    },
+    @cli.Command(help: "Export the graph or a report")
+    Export {
+        @cli.Command(short: "F", help: "json, dot, mermaid, markdown (architecture report), impact, violations", default: "json")
+        format: str,
+        @cli.Command(short: "o", help: "Write to this file instead of standard output")
+        output: Option<str>,
+        @cli.Command(help: "Every node and edge (symbols, directories) instead of the file-level dependency graph (dot/mermaid)")
+        full: bool,
+    },
+    @cli.Command(help: "Serve repository intelligence to AI agents over MCP (stdio)")
+    Mcp,
+}

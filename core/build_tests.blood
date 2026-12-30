@@ -1,0 +1,501 @@
+namespace bloodgraph
+
+/// Static import whose local names equal the imported names.
+priv fn rs_t_imp(spec: str, names: Vec<str>) -> ImportRef {
+    ImportRef { spec: spec.clone(), kind: .Static, names: names.clone(), locals: names.clone() }
+}
+
+priv fn rs_t_type_imp(spec: str, names: Vec<str>) -> ImportRef {
+    ImportRef { spec: spec.clone(), kind: .Static, names: names.clone(), locals: names.clone(), type_only: true }
+}
+
+priv fn rs_t_reexp(spec: str, names: Vec<str>) -> ImportRef {
+    ImportRef { spec: spec.clone(), kind: .ReExport, names: names.clone(), locals: names.clone() }
+}
+
+priv fn rs_t_all(spec: str) -> ImportRef { ImportRef { spec: spec.clone(), kind: .ReExportAll } }
+
+priv fn rs_t_exp(name: str, kind: SymbolKind) -> Symbol { Symbol { name: name.clone(), kind, exported: true } }
+
+priv fn rs_t_local(name: str, kind: SymbolKind) -> Symbol { Symbol { name: name.clone(), kind } }
+
+priv fn rs_t_method(parent: str, name: str) -> Symbol { Symbol { name: name.clone(), kind: .Method, parent: parent.clone() } }
+
+priv fn rs_t_call(callee: str, caller: str) -> CallRef { CallRef { callee: callee.clone(), caller: caller.clone() } }
+
+/// Hand-built facts mirroring examples/sample-typescript-app/src.
+priv fn rs_t_sample_facts() -> Vec<FileFacts> {
+    [
+        FileFacts {
+            path: "src/admin/Dashboard.tsx"
+            lang: .Tsx
+            imports: [ImportRef { spec: "react", kind: .Static, names: ["default", "useState"], locals: ["React", "useState"] }, rs_t_imp("@shared/money", ["Money"]), rs_t_type_imp("../services/orders/orderService", ["LineItem"])]
+            symbols: [rs_t_local("Props", .Interface), Symbol { name: "Dashboard", kind: .Function, exported: true, default_export: true, loc: Loc { line: 10u32, col: 1u32 } }]
+            calls: [rs_t_call("useState", "Dashboard"), rs_t_call("Money.fromCents", "Dashboard"), rs_t_call("setOpen", "Dashboard")]
+        }
+        FileFacts {
+            path: "src/auth/index.ts"
+            lang: .TypeScript
+            imports: [rs_t_reexp("./middleware", ["authMiddleware"]), rs_t_reexp("./jwt", ["signToken", "verifyToken"]), ImportRef { spec: "./jwt", kind: .ReExport, names: ["Claims"], locals: ["Claims"], type_only: true }]
+            exports: [ExportRef { name: "authMiddleware", from: "./middleware" }, ExportRef { name: "signToken", from: "./jwt" }, ExportRef { name: "verifyToken", from: "./jwt" }, ExportRef { name: "Claims", from: "./jwt", type_only: true }]
+        }
+        FileFacts {
+            path: "src/auth/jwt.ts"
+            lang: .TypeScript
+            imports: [ImportRef { spec: "jsonwebtoken", kind: .Static, names: ["default"], locals: ["jwt"] }, rs_t_imp("@shared/config", ["config"])]
+            symbols: [rs_t_exp("Claims", .Interface), rs_t_exp("signToken", .Function), rs_t_exp("verifyToken", .Function)]
+            calls: [rs_t_call("jwt.sign", "signToken"), rs_t_call("jwt.verify", "verifyToken")]
+        }
+        FileFacts {
+            path: "src/auth/middleware.ts"
+            lang: .TypeScript
+            imports: [rs_t_type_imp("express", ["Request", "Response", "NextFunction"]), rs_t_imp("./jwt", ["verifyToken"]), rs_t_imp("@shared/errors", ["AppError"])]
+            symbols: [rs_t_exp("authMiddleware", .Function)]
+            calls: [rs_t_call("next", "authMiddleware"), rs_t_call("AppError", "authMiddleware"), rs_t_call("verifyToken", "authMiddleware")]
+        }
+        FileFacts {
+            path: "src/controllers/orderController.ts"
+            lang: .TypeScript
+            imports: [rs_t_type_imp("express", ["Request", "Response"]), rs_t_imp("../services/orders/orderService", ["processOrder"]), rs_t_imp("../database/repository", ["OrderRepository"]), rs_t_imp("@shared/money", ["Money"]), ImportRef { spec: "../reports/salesReport", kind: .Dynamic, loc: Loc { line: 18u32, col: 39u32 } }]
+            symbols: [rs_t_local("repo", .Constant), rs_t_exp("placeOrder", .Function), rs_t_exp("orderReport", .Function)]
+            calls: [rs_t_call("OrderRepository", ""), rs_t_call("Money.fromCents", "placeOrder"), rs_t_call("processOrder", "placeOrder"), rs_t_call("res.json", "placeOrder"), rs_t_call("repo.findById", "orderReport"), rs_t_call("renderSalesReport", "orderReport")]
+        }
+        FileFacts {
+            path: "src/controllers/userController.ts"
+            lang: .TypeScript
+            imports: [rs_t_type_imp("express", ["Request", "Response"]), rs_t_imp("../services/users/userService", ["UserService"]), rs_t_imp("@shared/errors", ["toHttpError"])]
+            symbols: [rs_t_local("users", .Constant), rs_t_exp("getUser", .Function), rs_t_exp("createUser", .Function)]
+            calls: [rs_t_call("UserService", ""), rs_t_call("toHttpError", "getUser")]
+        }
+        FileFacts {
+            path: "src/database/connection.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("pg", ["Pool"]), rs_t_imp("@shared/config", ["config"])]
+            symbols: [rs_t_exp("pool", .Constant)]
+            calls: [rs_t_call("Pool", "pool")]
+        }
+        FileFacts {
+            path: "src/database/index.ts"
+            lang: .TypeScript
+            imports: [rs_t_all("./repository"), rs_t_reexp("./connection", ["pool"])]
+        }
+        FileFacts {
+            path: "src/database/repository.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("./connection", ["pool"]), rs_t_imp("@shared/logger", ["logger"])]
+            symbols: [
+                Symbol { name: "Repository", kind: .Class, loc: Loc { line: 4u32, col: 1u32 } }
+                rs_t_method("Repository", "findById")
+                rs_t_method("Repository", "insert")
+                rs_t_method("Repository", "update")
+                Symbol { name: "UserRepository", kind: .Class, exported: true, extends: ["Repository"] }
+                Symbol { name: "OrderRepository", kind: .Class, exported: true, extends: ["Repository"] }
+                Symbol { name: "InventoryRepository", kind: .Class, exported: true, extends: ["Repository"] }
+                rs_t_method("InventoryRepository", "decrement")
+                rs_t_method("InventoryRepository", "increment")
+            ]
+            calls: [rs_t_call("pool.query", "Repository.findById"), rs_t_call("logger.debug", "Repository.insert"), rs_t_call("pool.query", "InventoryRepository.decrement")]
+        }
+        FileFacts {
+            path: "src/gateway/routes.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("express", ["Router"]), ImportRef { spec: "../controllers/orderController", kind: .Static, names: ["*"], locals: ["orders"] }, rs_t_imp("../controllers/userController", ["getUser", "createUser"])]
+            symbols: [rs_t_exp("router", .Constant)]
+            calls: [rs_t_call("Router", "router"), rs_t_call("router.get", ""), rs_t_call("router.post", "")]
+        }
+        FileFacts {
+            path: "src/gateway/server.ts"
+            lang: .TypeScript
+            imports: [ImportRef { spec: "express", kind: .Static, names: ["default"], locals: ["express"] }, rs_t_imp("./routes", ["router"]), rs_t_imp("../auth", ["authMiddleware"]), rs_t_imp("@shared/logger", ["logger"])]
+            symbols: [rs_t_exp("startServer", .Function)]
+            calls: [rs_t_call("express", "startServer"), rs_t_call("app.use", "startServer"), rs_t_call("app.listen", "startServer"), rs_t_call("logger.info", "startServer")]
+        }
+        FileFacts {
+            path: "src/main.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("./gateway/server", ["startServer"])]
+            calls: [rs_t_call("startServer", ""), rs_t_call("Number", "")]
+        }
+        FileFacts {
+            path: "src/reports/salesReport.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("@shared/money", ["Money"])]
+            symbols: [rs_t_exp("renderSalesReport", .Function)]
+            calls: [rs_t_call("Money.fromCents", "renderSalesReport")]
+        }
+        FileFacts {
+            path: "src/services/inventory/inventoryService.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("../../database/repository", ["InventoryRepository"]), rs_t_type_imp("../orders/orderService", ["LineItem"])]
+            symbols: [rs_t_local("stock", .Constant), rs_t_exp("reserveStock", .Function), rs_t_exp("releaseStock", .Function)]
+            calls: [rs_t_call("InventoryRepository", "stock"), rs_t_call("stock.decrement", "reserveStock"), rs_t_call("stock.increment", "releaseStock")]
+        }
+        FileFacts {
+            path: "src/services/orders/orderService.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("@db", ["OrderRepository"]), rs_t_imp("../payments/paymentService", ["chargeCard"]), rs_t_imp("../inventory/inventoryService", ["reserveStock", "releaseStock"]), rs_t_imp("@shared/money", ["Money"]), rs_t_imp("@shared/logger", ["logger"])]
+            symbols: [rs_t_exp("OrderStatus", .TypeAlias), rs_t_exp("LineItem", .Interface), rs_t_local("orders", .Constant), rs_t_exp("processOrder", .Function), rs_t_exp("markRefunded", .Function)]
+            calls: [rs_t_call("OrderRepository", "orders"), rs_t_call("reserveStock", "processOrder"), rs_t_call("chargeCard", "processOrder"), rs_t_call("orders.insert", "processOrder"), rs_t_call("logger.info", "processOrder"), rs_t_call("releaseStock", "processOrder"), rs_t_call("orders.update", "markRefunded")]
+        }
+        FileFacts {
+            path: "src/services/payments/paymentService.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("@shared/money", ["Money"]), rs_t_imp("@shared/errors", ["AppError"]), rs_t_imp("../orders/orderService", ["markRefunded"]), rs_t_imp("../../config/flags", ["featureFlags"])]
+            symbols: [rs_t_exp("Receipt", .Interface), rs_t_exp("chargeCard", .Function), rs_t_exp("refund", .Function)]
+            calls: [rs_t_call("AppError", "chargeCard"), rs_t_call("Date.now", "chargeCard"), rs_t_call("markRefunded", "refund")]
+        }
+        FileFacts {
+            path: "src/services/users/userService.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("@db", ["UserRepository"]), rs_t_imp("@shared/logger", ["logger"]), rs_t_imp("zod", ["z"])]
+            symbols: [rs_t_local("Email", .Constant), rs_t_exp("UserService", .Class), rs_t_method("UserService", "find"), rs_t_method("UserService", "register")]
+            calls: [rs_t_call("z.string", "Email"), rs_t_call("UserRepository", "UserService"), rs_t_call("Email.parse", "UserService.register"), rs_t_call("logger.info", "UserService.register")]
+        }
+        FileFacts { path: "src/shared/config.ts", lang: .TypeScript, symbols: [rs_t_exp("config", .Constant)] }
+        FileFacts {
+            path: "src/shared/errors.ts"
+            lang: .TypeScript
+            symbols: [Symbol { name: "AppError", kind: .Class, exported: true, extends: ["Error"] }, rs_t_exp("toHttpError", .Function)]
+            calls: [rs_t_call("String", "toHttpError")]
+        }
+        FileFacts {
+            path: "src/shared/index.ts"
+            lang: .TypeScript
+            imports: [rs_t_all("./logger"), rs_t_all("./money"), rs_t_all("./errors"), rs_t_reexp("./config", ["config"])]
+        }
+        FileFacts {
+            path: "src/shared/logger.ts"
+            lang: .TypeScript
+            symbols: [rs_t_local("Level", .TypeAlias), rs_t_local("write", .Function), rs_t_exp("logger", .Constant)]
+            calls: [rs_t_call("console.log", "write"), rs_t_call("JSON.stringify", "write"), rs_t_call("write", "logger")]
+        }
+        FileFacts {
+            path: "src/shared/money.ts"
+            lang: .TypeScript
+            symbols: [rs_t_exp("Money", .Class), rs_t_method("Money", "fromCents"), rs_t_method("Money", "add"), rs_t_method("Money", "format")]
+            calls: [rs_t_call("Number.isInteger", "Money.fromCents"), rs_t_call("Error", "Money.fromCents"), rs_t_call("Money", "Money.fromCents"), rs_t_call("Money", "Money.add")]
+        }
+    ]
+}
+
+priv fn rs_t_sample_cfg(facts: Vec<FileFacts>) -> ResolverConfig {
+    let files: Set<str> = Set.new()
+    for f in facts { let _ = files.insert(f.path.clone()) }
+    let ts = parse_tsconfig("{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@shared/*\": [\"src/shared/*\"], \"@db\": [\"src/database/index.ts\"] } } }", "")
+    ResolverConfig { files, aliases: ts.aliases, base_url: ts.base_url }
+}
+
+/// First edge `from_key -> to_key` of `kind`, if any.
+priv fn rs_t_find_edge(g: Graph, from_key: str, to_key: str, kind: EdgeKind) -> Option<Edge> {
+    let .Some(a) = g.find(from_key) else { return .None }
+    let .Some(b) = g.find(to_key) else { return .None }
+    for eid in g.out_edges[a] {
+        let e = g.edges[eid]
+        if e.to == b && e.kind == kind { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn rs_t_has(g: Graph, from_key: str, to_key: str, kind: EdgeKind, status: Resolution) -> bool {
+    match rs_t_find_edge(g, from_key, to_key, kind) {
+        .Some(e) => e.status == status,
+        .None => false,
+    }
+}
+
+priv fn rs_t_kind_of(g: Graph, key: str) -> Option<NodeKind> {
+    let .Some(id) = g.find(key) else { return .None }
+    .Some(g.nodes[id].kind)
+}
+
+/// Node keys and edge tuples (by node key), for determinism comparisons.
+priv fn rs_t_dump(g: Graph) -> Vec<str> {
+    let out: Vec<str> = [n.key.clone() for n in g.nodes]
+    for e in g.edges {
+        out.push("${g.nodes[e.from].key}>${g.nodes[e.to].key}>${e.kind.label()}>${e.status.label()}>${e.detail}>${e.loc.line}:${e.loc.col}>${e.type_only}>${e.dynamic}")
+    }
+    out
+}
+
+priv fn rs_t_sample_graph() -> Graph {
+    let facts = rs_t_sample_facts()
+    build_graph("sample-shop", facts, rs_t_sample_cfg(facts))
+}
+
+test "resolver: sample graph is well formed" {
+    let g = rs_t_sample_graph()
+    assert g.problems().is_empty()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        assert e.from < g.nodes.len() && e.to < g.nodes.len()
+        assert g.out_edges[e.from].contains(i)
+        assert g.in_edges[e.to].contains(i)
+    }
+    assert rs_t_kind_of(g, "repo:sample-shop") == .Some(.Repository)
+    assert g.of_kind(.File).len() == 22
+    assert g.of_kind(.Unresolved).len() == 1
+    assert g.of_kind(.External).len() == 6
+}
+
+test "resolver: sample directories and files" {
+    let g = rs_t_sample_graph()
+    assert rs_t_has(g, "repo:sample-shop", "dir:src", .Contains, .Resolved)
+    assert rs_t_has(g, "dir:src", "dir:src/services", .Contains, .Resolved)
+    assert rs_t_has(g, "dir:src/services", "dir:src/services/orders", .Contains, .Resolved)
+    assert rs_t_has(g, "dir:src/services/orders", "file:src/services/orders/orderService.ts", .Contains, .Resolved)
+    assert rs_t_has(g, "dir:src", "file:src/main.ts", .Contains, .Resolved)
+    let d = g.nodes[g.find("dir:src/services/orders") ?? 0]
+    assert d.kind == .Directory && d.name == "orders" && d.path == "src/services/orders"
+    let f = g.nodes[g.file("src/admin/Dashboard.tsx") ?? 0]
+    assert f.name == "Dashboard.tsx" && f.lang == "tsx" && f.path == "src/admin/Dashboard.tsx"
+    assert g.of_kind(.Directory).len() == 13
+}
+
+test "resolver: sample symbols and exports" {
+    let g = rs_t_sample_graph()
+    let dash = g.nodes[g.find("sym:src/admin/Dashboard.tsx#Dashboard") ?? 0]
+    assert dash.kind == .Function && dash.path == "src/admin/Dashboard.tsx" && dash.loc == Loc { line: 10u32, col: 1u32 }
+    assert (rs_t_find_edge(g, "file:src/admin/Dashboard.tsx", "sym:src/admin/Dashboard.tsx#Dashboard", .Exports) ?? Edge { from: 0, to: 0, kind: .Exports }).detail == "default"
+    assert rs_t_find_edge(g, "file:src/admin/Dashboard.tsx", "sym:src/admin/Dashboard.tsx#Props", .Exports).is_none()
+    assert rs_t_has(g, "file:src/admin/Dashboard.tsx", "sym:src/admin/Dashboard.tsx#Props", .Contains, .Resolved)
+    assert rs_t_kind_of(g, "sym:src/services/orders/orderService.ts#OrderStatus") == .Some(.TypeAlias)
+    assert rs_t_kind_of(g, "sym:src/services/orders/orderService.ts#LineItem") == .Some(.Interface)
+    assert rs_t_kind_of(g, "sym:src/shared/config.ts#config") == .Some(.Constant)
+    assert rs_t_kind_of(g, "sym:src/shared/money.ts#Money.fromCents") == .Some(.Method)
+    assert rs_t_has(g, "sym:src/shared/money.ts#Money", "sym:src/shared/money.ts#Money.fromCents", .Contains, .Resolved)
+    assert rs_t_find_edge(g, "file:src/shared/money.ts", "sym:src/shared/money.ts#Money.fromCents", .Contains).is_none()
+}
+
+test "resolver: sample imports cycle unresolved externals dynamic" {
+    let g = rs_t_sample_graph()
+    let orders = "file:src/services/orders/orderService.ts"
+    let pay = "file:src/services/payments/paymentService.ts"
+    assert rs_t_has(g, orders, pay, .Imports, .Resolved)
+    assert rs_t_has(g, pay, orders, .Imports, .Resolved)
+    let flags = "unresolved:src/services/payments/paymentService.ts|../../config/flags"
+    assert rs_t_kind_of(g, flags) == .Some(.Unresolved)
+    assert g.nodes[g.find(flags) ?? 0].name == "../../config/flags"
+    assert rs_t_has(g, pay, flags, .Imports, .Unresolved)
+    assert g.file("config/flags.ts").is_none()
+    for ext in ["express", "pg", "zod", "jsonwebtoken", "react"] {
+        assert rs_t_kind_of(g, "ext:$ext") == .Some(.External)
+    }
+    assert rs_t_has(g, "file:src/auth/jwt.ts", "ext:jsonwebtoken", .Imports, .External)
+    assert rs_t_has(g, "file:src/database/connection.ts", "ext:pg", .Imports, .External)
+    let dynamic = rs_t_find_edge(g, "file:src/controllers/orderController.ts", "file:src/reports/salesReport.ts", .Imports) ?? Edge { from: 0, to: 0, kind: .Imports }
+    assert dynamic.dynamic && dynamic.detail == "../reports/salesReport" && dynamic.loc == Loc { line: 18u32, col: 39u32 }
+    let typed = rs_t_find_edge(g, "file:src/admin/Dashboard.tsx", orders, .Imports) ?? Edge { from: 0, to: 0, kind: .Imports }
+    assert typed.type_only && !typed.dynamic
+    assert rs_t_has(g, orders, "file:src/database/index.ts", .Imports, .Resolved)
+    assert rs_t_has(g, "file:src/admin/Dashboard.tsx", "file:src/shared/money.ts", .Imports, .Resolved)
+    assert rs_t_has(g, "file:src/gateway/server.ts", "file:src/auth/index.ts", .Imports, .Resolved)
+}
+
+test "resolver: sample every import has an edge" {
+    let facts = rs_t_sample_facts()
+    let g = build_graph("sample-shop", facts, rs_t_sample_cfg(facts))
+    for f in facts {
+        let from = g.file(f.path) ?? 0
+        for imp in f.imports {
+            let found = false
+            for eid in g.out_edges[from] {
+                if g.edges[eid].detail == imp.spec && (g.edges[eid].kind == .Imports || g.edges[eid].kind == .Exports) { found = true }
+            }
+            assert found
+        }
+    }
+}
+
+test "resolver: sample re-exports" {
+    let g = rs_t_sample_graph()
+    assert rs_t_has(g, "file:src/auth/index.ts", "file:src/auth/middleware.ts", .Exports, .Resolved)
+    assert rs_t_has(g, "file:src/auth/index.ts", "file:src/auth/jwt.ts", .Exports, .Resolved)
+    assert rs_t_has(g, "file:src/database/index.ts", "file:src/database/repository.ts", .Exports, .Resolved)
+    assert rs_t_has(g, "file:src/database/index.ts", "file:src/database/connection.ts", .Exports, .Resolved)
+    assert rs_t_find_edge(g, "file:src/database/index.ts", "file:src/database/repository.ts", .Imports).is_none()
+}
+
+test "resolver: sample extends" {
+    let g = rs_t_sample_graph()
+    let repo = "sym:src/database/repository.ts#Repository"
+    for c in ["UserRepository", "OrderRepository", "InventoryRepository"] {
+        let e = rs_t_find_edge(g, "sym:src/database/repository.ts#$c", repo, .Extends) ?? Edge { from: 0, to: 0, kind: .Extends }
+        assert e.status == .Resolved && e.detail == "Repository"
+    }
+    assert rs_t_kind_of(g, "ext:builtin:Error") == .Some(.External)
+    assert rs_t_has(g, "sym:src/shared/errors.ts#AppError", "ext:builtin:Error", .Extends, .External)
+}
+
+test "resolver: sample calls" {
+    let g = rs_t_sample_graph()
+    assert rs_t_has(g, "file:src/main.ts", "sym:src/gateway/server.ts#startServer", .Calls, .Resolved)
+    // Through the @db barrel (`export * from "./repository"`).
+    assert rs_t_has(g, "sym:src/services/orders/orderService.ts#orders", "sym:src/database/repository.ts#OrderRepository", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/services/users/userService.ts#UserService", "sym:src/database/repository.ts#UserRepository", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/database/repository.ts#Repository.findById", "sym:src/database/connection.ts#pool", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/database/repository.ts#Repository.insert", "sym:src/shared/logger.ts#logger", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/shared/logger.ts#logger", "sym:src/shared/logger.ts#write", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/shared/money.ts#Money.fromCents", "sym:src/shared/money.ts#Money", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/admin/Dashboard.tsx#Dashboard", "sym:src/shared/money.ts#Money", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/services/payments/paymentService.ts#refund", "sym:src/services/orders/orderService.ts#markRefunded", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:src/auth/middleware.ts#authMiddleware", "sym:src/shared/errors.ts#AppError", .Calls, .Resolved)
+    // Externals, globals and object methods get no edge.
+    let start = g.find("sym:src/gateway/server.ts#startServer") ?? 0
+    for t in g.targets(start, kind_bit(.Calls)) { assert g.nodes[t].key == "sym:src/shared/logger.ts#logger" }
+    let router = g.find("file:src/gateway/routes.ts") ?? 0
+    assert g.targets(router, kind_bit(.Calls)).is_empty()
+}
+
+test "resolver: sample determinism across input order" {
+    let facts = rs_t_sample_facts()
+    let cfg = rs_t_sample_cfg(facts)
+    let reversed: Vec<FileFacts> = []
+    for i in 0..facts.len() { reversed.push(facts[facts.len() - 1 - i].clone()) }
+    let rotated: Vec<FileFacts> = []
+    for i in 0..facts.len() { rotated.push(facts[(i + 7) % facts.len()].clone()) }
+    let a = rs_t_dump(build_graph("sample-shop", facts, cfg))
+    assert a == rs_t_dump(build_graph("sample-shop", reversed, cfg))
+    assert a == rs_t_dump(build_graph("sample-shop", rotated, cfg))
+}
+
+test "resolver: graph creates file nodes for files without facts" {
+    let files: Set<str> = Set.new()
+    let _ = files.insert("a.ts")
+    let _ = files.insert("data/x.json")
+    let facts: Vec<FileFacts> = [FileFacts { path: "a.ts", lang: .TypeScript, imports: [rs_t_imp("./data/x.json", ["default"])] }]
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    assert g.problems().is_empty()
+    assert rs_t_has(g, "file:a.ts", "file:data/x.json", .Imports, .Resolved)
+    assert g.nodes[g.file("data/x.json") ?? 0].lang == ""
+    assert rs_t_has(g, "repo:r", "file:a.ts", .Contains, .Resolved)
+    assert rs_t_has(g, "dir:data", "file:data/x.json", .Contains, .Resolved)
+}
+
+test "resolver: graph ambiguous import edge" {
+    let files: Set<str> = Set.new()
+    for p in ["m.ts", "u.ts", "u.tsx"] { let _ = files.insert(p.clone()) }
+    let facts: Vec<FileFacts> = [FileFacts { path: "m.ts", lang: .TypeScript, imports: [rs_t_imp("./u", ["x"])] }]
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    assert rs_t_has(g, "file:m.ts", "file:u.ts", .Imports, .Ambiguous)
+}
+
+test "resolver: graph heritage through imports" {
+    let files: Set<str> = Set.new()
+    for p in ["base.ts", "ns.ts", "b.ts"] { let _ = files.insert(p.clone()) }
+    let facts: Vec<FileFacts> = [
+        FileFacts { path: "base.ts", lang: .TypeScript, symbols: [Symbol { name: "Base", kind: .Class, exported: true, default_export: true }] }
+        FileFacts { path: "ns.ts", lang: .TypeScript, symbols: [rs_t_exp("Inner", .Class), rs_t_exp("Shape", .Interface)] }
+        FileFacts {
+            path: "b.ts"
+            lang: .TypeScript
+            imports: [ImportRef { spec: "./base", kind: .Static, names: ["default"], locals: ["B"] }, ImportRef { spec: "./ns", kind: .Static, names: ["*"], locals: ["ns"] }, rs_t_imp("react", ["Component"]), rs_t_imp("./ns", ["Shape"])]
+            symbols: [
+                Symbol { name: "One", kind: .Class, extends: ["B"], implements: ["Shape", "Missing"] }
+                Symbol { name: "Two", kind: .Class, extends: ["ns.Inner"], implements: ["Iterable<number>"] }
+                Symbol { name: "Three", kind: .Class, extends: ["Component<Props>"] }
+                Symbol { name: "Four", kind: .Class, extends: ["One"] }
+            ]
+        }
+    ]
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    assert g.problems().is_empty()
+    assert rs_t_has(g, "sym:b.ts#One", "sym:base.ts#Base", .Extends, .Resolved)
+    assert rs_t_has(g, "sym:b.ts#One", "sym:ns.ts#Shape", .Implements, .Resolved)
+    assert rs_t_has(g, "sym:b.ts#One", "unresolved:b.ts|Missing", .Implements, .Unresolved)
+    assert rs_t_kind_of(g, "unresolved:b.ts|Missing") == .Some(.Unresolved)
+    assert rs_t_has(g, "sym:b.ts#Two", "sym:ns.ts#Inner", .Extends, .Resolved)
+    let it = rs_t_find_edge(g, "sym:b.ts#Two", "ext:builtin:Iterable", .Implements) ?? Edge { from: 0, to: 0, kind: .Implements }
+    assert it.status == .External && it.detail == "Iterable<number>"
+    assert rs_t_has(g, "sym:b.ts#Three", "ext:react", .Extends, .External)
+    assert rs_t_has(g, "sym:b.ts#Four", "sym:b.ts#One", .Extends, .Resolved)
+}
+
+test "resolver: graph symbol kind map" {
+    let files: Set<str> = Set.new()
+    let _ = files.insert("k.ts")
+    let syms: Vec<Symbol> = [rs_t_local("F", .Function), rs_t_local("C", .Class), rs_t_local("I", .Interface), rs_t_local("T", .TypeAlias), rs_t_local("E", .Enum), rs_t_local("K", .Constant), rs_t_local("V", .Variable), rs_t_local("N", .Namespace), rs_t_method("C", "m")]
+    let g = build_graph("r", [FileFacts { path: "k.ts", lang: .TypeScript, symbols: syms }], ResolverConfig.new(files))
+    assert rs_t_kind_of(g, "sym:k.ts#F") == .Some(.Function)
+    assert rs_t_kind_of(g, "sym:k.ts#C") == .Some(.Class)
+    assert rs_t_kind_of(g, "sym:k.ts#I") == .Some(.Interface)
+    assert rs_t_kind_of(g, "sym:k.ts#T") == .Some(.TypeAlias)
+    assert rs_t_kind_of(g, "sym:k.ts#E") == .Some(.Enum)
+    assert rs_t_kind_of(g, "sym:k.ts#K") == .Some(.Constant)
+    assert rs_t_kind_of(g, "sym:k.ts#V") == .Some(.Constant)
+    assert rs_t_kind_of(g, "sym:k.ts#N") == .Some(.Module)
+    assert rs_t_kind_of(g, "sym:k.ts#C.m") == .Some(.Method)
+}
+
+test "resolver: graph merges collapsed imports of one spec" {
+    let files: Set<str> = Set.new()
+    for p in ["m.ts", "x.ts", "y.ts", "z.ts"] { let _ = files.insert(p.clone()) }
+    let facts: Vec<FileFacts> = [FileFacts {
+        path: "m.ts"
+        lang: .TypeScript
+        imports: [
+            rs_t_type_imp("./x", ["T"])
+            rs_t_imp("./x", ["v"])
+            ImportRef { spec: "./y", kind: .Dynamic }
+            rs_t_imp("./y", ["w"])
+            rs_t_type_imp("./z", ["A"])
+            rs_t_type_imp("./z", ["B"])
+        ]
+    }]
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    let none = Edge { from: 0, to: 0, kind: .Imports }
+    let x = rs_t_find_edge(g, "file:m.ts", "file:x.ts", .Imports) ?? none
+    assert x.detail == "./x" && !x.type_only
+    let y = rs_t_find_edge(g, "file:m.ts", "file:y.ts", .Imports) ?? none
+    assert y.detail == "./y" && !y.dynamic
+    let z = rs_t_find_edge(g, "file:m.ts", "file:z.ts", .Imports) ?? none
+    assert z.detail == "./z" && z.type_only
+}
+
+test "resolver: graph cyclic export-star barrels terminate" {
+    let files: Set<str> = Set.new()
+    let facts: Vec<FileFacts> = []
+    for i in 0..8 {
+        let others: Vec<ImportRef> = [rs_t_all("./b$j") for j in 0..8 if j != i]
+        others.push(rs_t_all("./leaf"))
+        facts.push(FileFacts { path: "b$i.ts", lang: .TypeScript, imports: others })
+        let _ = files.insert("b$i.ts")
+    }
+    facts.push(FileFacts { path: "leaf.ts", lang: .TypeScript, symbols: [rs_t_exp("Leaf", .Class)] })
+    facts.push(FileFacts {
+        path: "use.ts"
+        lang: .TypeScript
+        imports: [rs_t_imp("./b0", ["Leaf", "missing", "Gone"])]
+        symbols: [Symbol { name: "U", kind: .Class, extends: ["Leaf"], implements: ["Gone"] }]
+        calls: [rs_t_call("Leaf", "U"), rs_t_call("missing", "U")]
+    })
+    for p in ["leaf.ts", "use.ts"] { let _ = files.insert(p.clone()) }
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    assert g.problems().is_empty()
+    assert rs_t_has(g, "sym:use.ts#U", "sym:leaf.ts#Leaf", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:use.ts#U", "file:b0.ts", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:use.ts#U", "sym:leaf.ts#Leaf", .Extends, .Resolved)
+    assert rs_t_has(g, "sym:use.ts#U", "unresolved:use.ts|Gone", .Implements, .Unresolved)
+}
+
+test "resolver: graph renamed re-export and default-only symbol" {
+    let files: Set<str> = Set.new()
+    for p in ["base.ts", "barrel.ts", "c.ts"] { let _ = files.insert(p.clone()) }
+    let facts: Vec<FileFacts> = [
+        FileFacts { path: "base.ts", lang: .TypeScript, symbols: [rs_t_exp("Base", .Class), Symbol { name: "make", kind: .Function, default_export: true }] }
+        FileFacts { path: "barrel.ts", lang: .TypeScript, imports: [ImportRef { spec: "./base", kind: .ReExport, names: ["Base", "default"], locals: ["Core", "make"] }] }
+        FileFacts {
+            path: "c.ts"
+            lang: .TypeScript
+            imports: [rs_t_imp("./barrel", ["Core", "make"]), rs_t_imp("./nowhere", ["Lost"])]
+            symbols: [Symbol { name: "C", kind: .Class, extends: ["Core"], implements: ["Lost"] }]
+            calls: [rs_t_call("make", "C")]
+        }
+    ]
+    let g = build_graph("r", facts, ResolverConfig.new(files))
+    assert g.problems().is_empty()
+    assert rs_t_has(g, "sym:c.ts#C", "sym:base.ts#Base", .Extends, .Resolved)
+    assert rs_t_has(g, "sym:c.ts#C", "sym:base.ts#make", .Calls, .Resolved)
+    assert rs_t_has(g, "sym:c.ts#C", "unresolved:c.ts|Lost", .Implements, .Unresolved)
+    let e = rs_t_find_edge(g, "file:base.ts", "sym:base.ts#make", .Exports) ?? Edge { from: 0, to: 0, kind: .Exports }
+    assert e.detail == "default"
+}

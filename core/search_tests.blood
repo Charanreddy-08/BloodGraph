@@ -1,0 +1,109 @@
+namespace bloodgraph
+
+priv fn ru_t_sym(mut g: Graph, kind: NodeKind, name: str, path: str, line: u32) -> u64 {
+    let id = g.add_node(kind, "sym:$path#$name", name, path)
+    g.nodes[id].loc = Loc { line, col: 1u32 }
+    id
+}
+
+/// Ids: 0 file src/user.ts, 1 function user, 2 class UserService, 3 function getUser,
+/// 4 function Users, 5 directory src/user, 6 external user-agent, 7 unresolved user,
+/// 8 module users, 9 interface Order.
+priv fn ru_t_search_graph() -> Graph {
+    let g = Graph.new()
+    let f = g.add_node(.File, "file:src/user.ts", "user.ts", "src/user.ts")
+    g.nodes[f].lang = "typescript"
+    let _ = ru_t_sym(mut g, .Function, "user", "src/user.ts", 3u32)
+    let _ = ru_t_sym(mut g, .Class, "UserService", "src/svc.ts", 10u32)
+    let _ = ru_t_sym(mut g, .Function, "getUser", "src/svc.ts", 20u32)
+    let _ = ru_t_sym(mut g, .Function, "Users", "src/list.ts", 0u32)
+    let _ = g.add_node(.Directory, "dir:src/user", "user", "src/user")
+    let _ = g.add_node(.External, "ext:user-agent", "user-agent", "")
+    let _ = g.add_node(.Unresolved, "unresolved:src/a.ts|user", "user", "")
+    let _ = g.add_node(.Module, "mod:users", "users", "src/users")
+    let _ = ru_t_sym(mut g, .Interface, "Order", "src/order.ts", 1u32)
+    g
+}
+
+test "rules: search ranks exact, then prefix, then fuzzy" {
+    let ix = SearchIndex.build(ru_t_search_graph())
+    let hits = ix.query("user", SearchFilter {})
+    assert hits[0].node == 1 && hits[0].label == "user"
+    assert hits[0].detail == "src/user.ts:3"
+    assert hits[0].kind == .Function
+    let prefix: Vec<u64> = [h.node for h in hits.slice(1, 5)]
+    for n in [2u64, 4u64, 6u64, 8u64] { assert prefix.contains(n) }
+    let rest: Vec<u64> = [h.node for h in hits.slice(5, hits.len())]
+    assert rest.contains(0) && rest.contains(3)
+    assert !([h.node for h in hits].contains(5)) && !([h.node for h in hits].contains(7))
+    assert !([h.node for h in hits].contains(9))
+    for i in 1..hits.len() { assert hits[i - 1].score >= hits[i].score }
+}
+
+test "rules: search is case-insensitive for exact matches" {
+    let ix = SearchIndex.build(ru_t_search_graph())
+    let hits = ix.query("USERSERVICE", SearchFilter {})
+    assert hits.len() == 1 && hits[0].node == 2
+}
+
+test "rules: search filters kinds and limits" {
+    let ix = SearchIndex.build(ru_t_search_graph())
+    let classes = ix.query("user", SearchFilter { kinds: [.Class] })
+    assert [h.node for h in classes] == [2u64]
+    let files = ix.query("user", SearchFilter { kinds: [.File, .External] })
+    assert [h.node for h in files].len() == 2
+    assert files[0].node == 6 && files[1].node == 0
+    assert files[1].detail == "typescript" && files[0].detail == "external"
+    assert ix.query("user", SearchFilter { limit: 2 }).len() == 2
+    assert ix.query("user", SearchFilter { limit: 0 }).len() == 7
+    assert ix.query("user", SearchFilter { kinds: [.Directory] }).is_empty()
+}
+
+test "rules: empty and unmatched queries" {
+    let ix = SearchIndex.build(ru_t_search_graph())
+    assert ix.query("", SearchFilter {}).is_empty()
+    assert ix.query("   ", SearchFilter {}).is_empty()
+    assert ix.query("zzzz", SearchFilter {}).is_empty()
+}
+
+test "rules: search ties break by label then node id" {
+    let g = Graph.new()
+    let b = ru_t_sym(mut g, .Function, "dup", "src/b.ts", 1u32)
+    let a = ru_t_sym(mut g, .Function, "dup", "src/a.ts", 1u32)
+    let ix = SearchIndex.build(g)
+    let hits = ix.query("dup", SearchFilter {})
+    assert [h.node for h in hits] == [b, a]
+    let again = ix.query("dup", SearchFilter {})
+    assert hits == again
+    let ix2 = SearchIndex.build(ru_t_search_graph())
+    assert ix2.query("us", SearchFilter {}) == ix2.query("us", SearchFilter {})
+}
+
+test "rules: search kind words" {
+    assert search_kinds_of("file") == .Some(.File)
+    assert search_kinds_of("type") == .Some(.TypeAlias)
+    assert search_kinds_of("external") == .Some(.External)
+    assert search_kinds_of("module") == .Some(.Module)
+    assert search_kinds_of("directory") == .None
+    assert search_kinds_of("") == .None
+}
+
+test "rules: search exact match wins even when smart case rejects the fuzzy match" {
+    let ix = SearchIndex.build(ru_t_search_graph())
+    let hits = ix.query("USER", SearchFilter {})
+    assert hits[0].node == 1
+    for h in hits.slice(1, hits.len()) { assert h.score < hits[0].score }
+    let k = ix.query("Users", SearchFilter { kinds: [.Function], limit: 1 })
+    assert [h.node for h in k] == [4u64]
+}
+
+test "rules: search tiers hold for long labels" {
+    let g = Graph.new()
+    let long = "ab"
+    for _ in 0..300 { long.push("_ab") }
+    let a = ru_t_sym(mut g, .Function, long, "src/a.ts", 1u32)
+    let b = ru_t_sym(mut g, .Function, "zz_${long}", "src/b.ts", 1u32)
+    let ix = SearchIndex.build(g)
+    let hits = ix.query(long, SearchFilter {})
+    assert [h.node for h in hits] == [a, b]
+}

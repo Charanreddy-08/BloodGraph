@@ -1,0 +1,267 @@
+/// The graph model: typed nodes, typed edges with resolution status and source locations, and
+/// forward/reverse adjacency kept in sync on every insert. See docs/graph-model.md.
+namespace bloodgraph
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeKind { Repository, Directory, File, Module, Function, Class, Interface, TypeAlias, Method, Constant, Enum, External, Unresolved, Service }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EdgeKind { Contains, Imports, Exports, Calls, References, Extends, Implements, DependsOn }
+
+/// How an import specifier or reference was resolved.
+@derive(Copy, Eq, Hash, Show)
+pub enum Resolution {
+    /// Points at a file or symbol inside the repository.
+    Resolved
+    /// A package outside the repository (`node_modules`, builtin, URL).
+    External
+    /// Looked like a repository path but nothing matched. Never silently dropped.
+    Unresolved
+    /// Several candidates matched equally well; the first is used and this is recorded.
+    Ambiguous
+}
+
+/// 1-based line and column of a construct in its file; `line == 0` means unknown.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Loc {
+    pub line: u32 = 0u32
+    pub col: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub id: u64
+    pub kind: NodeKind
+    /// Unique, stable key: `file:src/a.ts`, `dir:src`, `sym:src/a.ts#Foo`, `ext:express`, `unresolved:src/a.ts|./x`.
+    pub key: str
+    pub name: str
+    /// Repository-relative file path (or directory path); empty for externals.
+    pub path: str = ""
+    pub loc: Loc = Loc {}
+    pub lang: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Edge {
+    pub from: u64
+    pub to: u64
+    pub kind: EdgeKind
+    pub status: Resolution = .Resolved
+    pub loc: Loc = Loc {}
+    /// The import specifier or referenced name as written in source.
+    pub detail: str = ""
+    /// `import type` / `export type`: erased at runtime.
+    pub type_only: bool = false
+    /// `import()` expression.
+    pub dynamic: bool = false
+}
+
+/// Bit for one edge kind; combine with `|` to select several.
+pub fn kind_bit(k: EdgeKind) -> u32 {
+    match k {
+        .Contains => 1u32
+        .Imports => 2u32
+        .Exports => 4u32
+        .Calls => 8u32
+        .References => 16u32
+        .Extends => 32u32
+        .Implements => 64u32
+        .DependsOn => 128u32
+    }
+}
+
+pub const ALL_EDGES: u32 = 255u32
+/// File-to-file dependency edges: imports (incl. re-exports) and depends-on.
+pub const DEP_EDGES: u32 = 2u32 | 4u32 | 128u32
+
+pub fn NodeKind.label(k: NodeKind) -> str {
+    match k {
+        .Repository => "repository"
+        .Directory => "directory"
+        .File => "file"
+        .Module => "module"
+        .Function => "function"
+        .Class => "class"
+        .Interface => "interface"
+        .TypeAlias => "type"
+        .Method => "method"
+        .Constant => "constant"
+        .Enum => "enum"
+        .External => "external"
+        .Unresolved => "unresolved"
+        .Service => "service"
+    }
+}
+
+pub fn EdgeKind.label(k: EdgeKind) -> str {
+    match k {
+        .Contains => "contains"
+        .Imports => "imports"
+        .Exports => "exports"
+        .Calls => "calls"
+        .References => "references"
+        .Extends => "extends"
+        .Implements => "implements"
+        .DependsOn => "depends_on"
+    }
+}
+
+pub fn Resolution.label(r: Resolution) -> str {
+    match r {
+        .Resolved => "resolved"
+        .External => "external"
+        .Unresolved => "unresolved"
+        .Ambiguous => "ambiguous"
+    }
+}
+
+/// Parses `NodeKind.label` output back; used by storage.
+pub fn node_kind_of(s: str) -> Option<NodeKind> {
+    match s {
+        "repository" => .Some(.Repository)
+        "directory" => .Some(.Directory)
+        "file" => .Some(.File)
+        "module" => .Some(.Module)
+        "function" => .Some(.Function)
+        "class" => .Some(.Class)
+        "interface" => .Some(.Interface)
+        "type" => .Some(.TypeAlias)
+        "method" => .Some(.Method)
+        "constant" => .Some(.Constant)
+        "enum" => .Some(.Enum)
+        "external" => .Some(.External)
+        "unresolved" => .Some(.Unresolved)
+        "service" => .Some(.Service)
+        _ => .None
+    }
+}
+
+pub fn edge_kind_of(s: str) -> Option<EdgeKind> {
+    match s {
+        "contains" => .Some(.Contains)
+        "imports" => .Some(.Imports)
+        "exports" => .Some(.Exports)
+        "calls" => .Some(.Calls)
+        "references" => .Some(.References)
+        "extends" => .Some(.Extends)
+        "implements" => .Some(.Implements)
+        "depends_on" => .Some(.DependsOn)
+        _ => .None
+    }
+}
+
+pub fn resolution_of(s: str) -> Option<Resolution> {
+    match s {
+        "resolved" => .Some(.Resolved)
+        "external" => .Some(.External)
+        "unresolved" => .Some(.Unresolved)
+        "ambiguous" => .Some(.Ambiguous)
+        _ => .None
+    }
+}
+
+/// A directed multigraph. `out_edges[n]` / `in_edges[n]` hold edge ids, so neighbour lookups never
+/// scan the edge list. Node ids are dense indices into `nodes`.
+pub struct Graph {
+    pub nodes: Vec<Node> = []
+    pub edges: Vec<Edge> = []
+    pub out_edges: Vec<Vec<u64>> = []
+    pub in_edges: Vec<Vec<u64>> = []
+    pub by_key: Map<str, u64> = Map.new()
+    /// Deduplicates identical (from, to, kind, detail) edges.
+    priv edge_keys: Set<str> = Set.new()
+}
+
+pub fn Graph.new() -> Graph { Graph {} }
+
+/// Returns the id of the node with `key`, inserting it if missing (later calls never duplicate).
+pub fn Graph.add_node(mut g: Graph, kind: NodeKind, key: str, name: str, path: str) -> u64 {
+    if g.by_key.lookup(key) is .Some(id) { return id }
+    let id = g.nodes.len()
+    g.nodes.push(Node { id, kind, key: key.clone(), name: name.clone(), path: path.clone() })
+    g.out_edges.push([])
+    g.in_edges.push([])
+    g.by_key.insert(key.clone(), id)
+    id
+}
+
+pub fn Graph.find(g: Graph, key: str) -> Option<u64> { g.by_key.lookup(key) }
+
+/// File node id for a repository-relative path.
+pub fn Graph.file(g: Graph, path: str) -> Option<u64> { g.by_key.lookup("file:$path") }
+
+/// Adds an edge unless an identical one exists; returns whether it was added.
+pub fn Graph.add_edge(mut g: Graph, move e: Edge) -> bool {
+    if e.from >= g.nodes.len() || e.to >= g.nodes.len() { return false }
+    let k = "${e.from}>${e.to}>${kind_bit(e.kind)}>${e.detail}"
+    if !g.edge_keys.insert(k) { return false }
+    let id = g.edges.len()
+    let from = e.from
+    let to = e.to
+    g.edges.push(move e)
+    g.out_edges[from].push(id)
+    g.in_edges[to].push(id)
+    true
+}
+
+pub fn Graph.node_count(g: Graph) -> u64 { g.nodes.len() }
+pub fn Graph.edge_count(g: Graph) -> u64 { g.edges.len() }
+
+/// Distinct targets of `n`'s outgoing edges whose kind is in `mask`, in first-seen order.
+pub fn Graph.targets(g: Graph, n: u64, mask: u32) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for eid in g.out_edges[n] {
+        let e = g.edges[eid]
+        if (kind_bit(e.kind) & mask) != 0u32 && e.to != n && seen.insert(e.to) { out.push(e.to) }
+    }
+    out
+}
+
+/// Distinct sources of `n`'s incoming edges whose kind is in `mask`, in first-seen order.
+pub fn Graph.sources(g: Graph, n: u64, mask: u32) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for eid in g.in_edges[n] {
+        let e = g.edges[eid]
+        if (kind_bit(e.kind) & mask) != 0u32 && e.from != n && seen.insert(e.from) { out.push(e.from) }
+    }
+    out
+}
+
+/// Ids of all nodes of `kind`, in id order.
+pub fn Graph.of_kind(g: Graph, kind: NodeKind) -> Vec<u64> {
+    [n.id for n in g.nodes if n.kind == kind]
+}
+
+/// Structural problems; empty for a well-formed graph. Checks the documented invariants:
+/// every edge references valid nodes and forward/reverse adjacency agree.
+pub fn Graph.problems(g: Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.out_edges.len() != g.nodes.len() || g.in_edges.len() != g.nodes.len() {
+        out.push("adjacency size differs from node count")
+        return out
+    }
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].id != i { out.push("node $i has id ${g.nodes[i].id}") }
+        if g.by_key.lookup(g.nodes[i].key) != .Some(i) { out.push("key index misses node $i") }
+    }
+    let fwd: u64 = 0
+    let rev: u64 = 0
+    for n in 0..g.nodes.len() {
+        for eid in g.out_edges[n] {
+            fwd += 1
+            if eid >= g.edges.len() || g.edges[eid].from != n { out.push("out edge $eid of node $n is wrong") }
+        }
+        for eid in g.in_edges[n] {
+            rev += 1
+            if eid >= g.edges.len() || g.edges[eid].to != n { out.push("in edge $eid of node $n is wrong") }
+        }
+    }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.from >= g.nodes.len() || e.to >= g.nodes.len() { out.push("edge $i references a missing node") }
+    }
+    if fwd != g.edges.len() || rev != g.edges.len() { out.push("adjacency counts $fwd/$rev differ from ${g.edges.len()} edges") }
+    out
+}

@@ -1,0 +1,113 @@
+/// Loads the resolver configuration of a repository from disk: `tsconfig.json` (or
+/// `jsconfig.json`) following relative `extends`, and npm/yarn/pnpm-style `workspaces` from the root
+/// `package.json`. Reads only files the scanner already listed; never executes anything.
+namespace bloodgraph.index
+
+pub struct Project {
+    /// Display name: the root directory's last path segment.
+    pub name: str
+    pub cfg: bloodgraph.ResolverConfig
+    /// Problems worth showing (unreadable or invalid config files, unfollowed `extends`).
+    pub notes: Vec<str> = []
+}
+
+/// Repository display name for `root` (absolute when it can be resolved).
+pub fn repo_name(root: str) -> str needs { std.sys.Fs } {
+    let abs = std.path.normalize(std.sys.Fs.resolve(root) ?? root.clone())
+    let parts = abs.split("/")
+    loop (i: u64 = parts.len()) {
+        if i == 0 { break "repository" }
+        if !parts[i - 1].is_empty() && parts[i - 1] != "." { break parts[i - 1].clone() }
+        continue(i - 1)
+    }
+}
+
+priv fn ix_read_rel(root: str, rel: str, mut notes: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(std.path.join(root, rel))
+    match move t {
+        .Some(x) => .Some(x)
+        .None => {
+            notes.push("could not read $rel")
+            .None
+        }
+    }
+}
+
+/// Parses `rel` and its relative `extends` chain (at most 8 levels); later files override
+/// `baseUrl` and `paths` of the files they extend, like TypeScript.
+priv fn ix_tsconfig_chain(root: str, rel: str, files: Set<str>, mut notes: Vec<str>) -> bloodgraph.TsConfig needs { std.sys.Fs } {
+    let chain: Vec<bloodgraph.TsConfig> = []
+    let cur = rel.clone()
+    let seen: Set<str> = Set.new()
+    loop (depth: u64 = 0) {
+        if depth >= 8 || !seen.insert(cur.clone()) { break }
+        let .Some(text) = ix_read_rel(root, cur, mut notes) else { break }
+        let tc = bloodgraph.parse_tsconfig(text, bloodgraph.dir_of(cur))
+        for e in tc.errors { notes.push("$cur: $e") }
+        let ext = tc.extends.clone()
+        chain.push(tc)
+        if ext.is_empty() { break }
+        if !ext.starts_with("./") && !ext.starts_with("../") {
+            notes.push("$cur: extends \"$ext\" (a package) is not followed")
+            break
+        }
+        let joined = bloodgraph.join_path(bloodgraph.dir_of(cur), ext)
+        let .Some(next) = bloodgraph.normalize_path(joined) else {
+            notes.push("$cur: extends \"$ext\" leaves the repository")
+            break
+        }
+        let file = if next.ends_with(".json") { next } else { "${next}.json" }
+        if !files.contains(file) {
+            notes.push("$cur: extends \"$ext\" not found")
+            break
+        }
+        cur = file
+        continue(depth + 1)
+    }
+    let out = bloodgraph.TsConfig {}
+    loop (i: u64 = chain.len()) {
+        if i == 0 { break }
+        let c = chain[i - 1]
+        if c.base_url is .Some(_) { out.base_url = c.base_url.clone() }
+        if !c.aliases.is_empty() { out.aliases = c.aliases.clone() }
+        continue(i - 1)
+    }
+    out
+}
+
+/// Builds the resolver configuration for a scanned repository.
+pub fn load_project(root: str, s: ScanResult) -> Project needs { std.sys.Fs } {
+    let files: Set<str> = Set.new()
+    for f in s.files { let _ = files.insert(f.path.clone()) }
+    for p in s.extra_files { let _ = files.insert(p.clone()) }
+    let notes: Vec<str> = []
+    let cfg = bloodgraph.ResolverConfig.new(files.clone())
+    let tsrel = if files.contains("tsconfig.json") { "tsconfig.json" } else if files.contains("jsconfig.json") { "jsconfig.json" } else { "" }
+    if !tsrel.is_empty() {
+        let tc = ix_tsconfig_chain(root, tsrel, files, mut notes)
+        cfg.base_url = tc.base_url.clone()
+        cfg.aliases = tc.aliases.clone()
+    }
+    if files.contains("package.json") {
+        if ix_read_rel(root, "package.json", mut notes) is .Some(text) {
+            let pj = bloodgraph.parse_package_json(text, "")
+            for e in pj.errors { notes.push("package.json: $e") }
+            for pattern in pj.workspaces {
+                for p in s.extra_files {
+                    if !p.ends_with("/package.json") { continue }
+                    let dir = bloodgraph.dir_of(p)
+                    if !bloodgraph.glob_match(pattern, dir) || dir == "" { continue }
+                    let .Some(wtext) = ix_read_rel(root, p, mut notes) else { continue }
+                    let w = bloodgraph.parse_package_json(wtext, dir)
+                    if w.name.is_empty() { continue }
+                    let entry: str = ""
+                    for e in w.entries {
+                        if entry.is_empty() && files.contains(e) { entry = e.clone() }
+                    }
+                    cfg.packages.push(bloodgraph.WorkspacePackage { name: w.name.clone(), dir: dir.clone(), entry })
+                }
+            }
+        }
+    }
+    Project { name: repo_name(root), cfg, notes }
+}

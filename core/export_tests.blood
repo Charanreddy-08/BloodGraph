@@ -1,0 +1,114 @@
+namespace bloodgraph
+
+/// Ids: 0 file src/a.ts, 1 file src/b.ts, 2 function `say "hi"\now` in a.ts, 3 external express,
+/// 4 unresolved ./missing, 5 directory src.
+priv fn ru_t_export_graph() -> Graph {
+    let g = Graph.new()
+    let a = g.add_node(.File, "file:src/a.ts", "a.ts", "src/a.ts")
+    g.nodes[a].lang = "typescript"
+    let b = g.add_node(.File, "file:src/b.ts", "b.ts", "src/b.ts")
+    let f = g.add_node(.Function, "sym:src/a.ts#say", "say \"hi\"\\\nnow", "src/a.ts")
+    g.nodes[f].loc = Loc { line: 7u32, col: 3u32 }
+    let ext = g.add_node(.External, "ext:express", "express", "")
+    let un = g.add_node(.Unresolved, "unresolved:src/a.ts|./missing", "./missing", "")
+    let dir = g.add_node(.Directory, "dir:src", "src", "src")
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Imports, loc: Loc { line: 1u32, col: 1u32 }, detail: "./b" })
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Imports, loc: Loc { line: 2u32, col: 1u32 }, detail: "./b.js", type_only: true })
+    let _ = g.add_edge(Edge { from: b, to: a, kind: .Imports, loc: Loc { line: 3u32, col: 9u32 }, detail: "./a", dynamic: true })
+    let _ = g.add_edge(Edge { from: a, to: ext, kind: .Imports, status: .External, detail: "express" })
+    let _ = g.add_edge(Edge { from: b, to: un, kind: .Imports, status: .Unresolved, detail: "./missing" })
+    let _ = g.add_edge(Edge { from: a, to: f, kind: .Contains })
+    let _ = g.add_edge(Edge { from: dir, to: a, kind: .Contains })
+    let _ = g.add_edge(Edge { from: f, to: b, kind: .Calls, detail: "b" })
+    g
+}
+
+test "rules: json export round-trips through std.json" {
+    let g = ru_t_export_graph()
+    let back = std.json.decode<RuJsonGraph>(export_json(g))?
+    assert back.format == "bloodgraph-graph/1"
+    assert back.nodes.len() == 6 && back.edges.len() == 8
+    assert back.nodes[2] == RuJsonNode { id: 2, kind: "function", key: "sym:src/a.ts#say", name: "say \"hi\"\\\nnow", path: "src/a.ts", line: 7u32, col: 3u32, lang: "" }
+    assert back.nodes[0].lang == "typescript"
+    assert back.nodes[3].kind == "external" && back.nodes[4].kind == "unresolved"
+    assert back.edges[1] == RuJsonEdge { from: 0, to: 1, kind: "imports", status: "resolved", line: 2u32, col: 1u32, detail: "./b.js", type_only: true, dynamic: false }
+    assert back.edges[2].dynamic
+    assert back.edges[4].status == "unresolved"
+    assert back.edges[7].kind == "calls"
+    assert std.json.decode<RuJsonGraph>(export_json(Graph.new()))?.nodes.is_empty()
+}
+
+test "rules: dot export escapes labels and styles nodes" {
+    let dot = export_dot(ru_t_export_graph(), false)
+    assert dot.starts_with("digraph bloodgraph {\n")
+    assert dot.ends_with("}\n")
+    assert dot.contains("  n2 [label=\"say \\\"hi\\\"\\\\\\nnow\"];\n")
+    assert dot.contains("  n0 [label=\"src/a.ts\"];\n")
+    assert dot.contains("  n3 [label=\"express\", style=filled, fillcolor=\"#e5e5e5\", color=gray];\n")
+    assert dot.contains("  n4 [label=\"./missing\", style=dashed, color=red, fontcolor=red];\n")
+    assert dot.contains("  n0 -> n1 [label=\"imports\"];\n")
+    assert dot.contains("  n0 -> n1 [label=\"imports\", style=dashed];\n")
+    assert dot.contains("  n1 -> n0 [label=\"imports\", style=dotted];\n")
+    assert dot.contains("  n5 -> n0 [label=\"contains\"];\n")
+    assert dot == export_dot(ru_t_export_graph(), false)
+}
+
+test "rules: dot file level keeps files, externals and dependency edges" {
+    let dot = export_dot(ru_t_export_graph(), true)
+    assert dot.contains("  n0 [label=\"src/a.ts\"];\n") && dot.contains("  n4 [")
+    assert !dot.contains("  n2 [") && !dot.contains("  n5 [")
+    assert dot.contains("  n0 -> n1;\n")
+    assert dot.contains("  n0 -> n1 [style=dashed];\n")
+    assert dot.contains("  n0 -> n3;\n") && dot.contains("  n1 -> n4;\n")
+    assert !dot.contains("n2") && !dot.contains("contains")
+}
+
+test "rules: mermaid export escapes labels and parses" {
+    let g = ru_t_export_graph()
+    let mm = export_mermaid(g, false)
+    assert mm.starts_with("flowchart LR\n")
+    assert mm.contains("  n2[\"say #quot;hi#quot;#92; now\"]\n")
+    assert mm.contains("  n3[\"express\"]:::external\n")
+    assert mm.contains("  n4[\"./missing\"]:::unresolved\n")
+    assert mm.contains("  n0 -->|imports| n1\n")
+    assert mm.contains("  n0 -.->|type| n1\n")
+    assert mm.contains("  n1 -.->|dynamic| n0\n")
+    assert mm.contains("classDef external ") && mm.contains("classDef unresolved ")
+    let _ = mermaid.parse(mm)?
+    let fl = export_mermaid(g, true)
+    assert !fl.contains("n2") && !fl.contains("n5") && fl.contains("  n0 --> n1\n")
+    let _ = mermaid.parse(fl)?
+    let tricky = Graph.new()
+    let _ = tricky.add_node(.File, "file:a#b.ts", "x", "a#b.ts")
+    let _ = tricky.add_node(.File, "file:#quot;.ts", "y", "#quot;.ts")
+    let tm = export_mermaid(tricky, true)
+    assert tm.contains("n0[\"a#35;b.ts\"]") && tm.contains("n1[\"#35;quot;.ts\"]")
+    let _ = mermaid.parse(tm)?
+}
+
+test "rules: mermaid warns above 400 nodes" {
+    let g = Graph.new()
+    for i in 0..401 { let _ = g.add_node(.File, "file:f$i.ts", "f$i.ts", "f$i.ts") }
+    let mm = export_mermaid(g, true)
+    assert mm.starts_with("%% warning: 401 nodes")
+    let _ = mermaid.parse_with_limits(mm, mermaid.Limits { max_nodes: 1000u32 })?
+    let small = Graph.new()
+    for i in 0..400 { let _ = small.add_node(.File, "file:f$i.ts", "f$i.ts", "f$i.ts") }
+    assert export_mermaid(small, true).starts_with("flowchart LR\n")
+}
+
+test "rules: mermaid and dot survive hostile labels" {
+    let g = Graph.new()
+    let _ = g.add_node(.File, "file:a", "", "src/[x]|{y};<z>.ts")
+    let _ = g.add_node(.File, "file:b", "", "src/`tick`.ts")
+    let _ = g.add_node(.Function, "sym:b#f", "f\r\n\"\\", "src/b.ts")
+    let _ = g.add_node(.External, "ext:é", "élan-%%-end", "")
+    let _ = g.add_edge(Edge { from: 0, to: 1, kind: .Imports, detail: "x" })
+    let _ = g.add_edge(Edge { from: 1, to: 3, kind: .Imports, status: .External, detail: "y" })
+    let mm = export_mermaid(g, false)
+    let _ = mermaid.parse(mm)?
+    assert !mm.contains("\r")
+    let dot = export_dot(g, false)
+    assert dot.contains("  n2 [label=\"f\\n\\\"\\\\\"];\n")
+    assert !dot.contains("\r")
+}

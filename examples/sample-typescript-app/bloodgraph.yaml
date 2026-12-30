@@ -1,0 +1,26 @@
+# Architecture rules checked by `bloodgraph validate`.
+rules:
+  - name: Controllers must not access database directly
+    severity: error
+    from: "src/controllers/**"
+    forbidden:
+      - "src/database/**"
+
+  - name: Shared utilities stay independent
+    severity: error
+    from: "src/shared/**"
+    forbidden:
+      - "src/services/**"
+      - "src/controllers/**"
+
+  - name: No circular dependencies
+    severity: warning
+    circular_dependencies: false
+
+  - name: Keep dependency chains short
+    severity: warning
+    max_depth: 8
+
+  - name: Limit coupling
+    severity: warning
+    max_fan_out: 10

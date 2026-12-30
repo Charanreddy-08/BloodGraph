@@ -1,0 +1,13 @@
+{
+  "name": "sample-shop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Original demo shop backend used to exercise BloodGraph. Not meant to be run.",
+  "dependencies": {
+    "express": "^4.19.0",
+    "jsonwebtoken": "^9.0.0",
+    "pg": "^8.11.0",
+    "zod": "^3.23.0",
+    "react": "^18.3.0"
+  }
+}

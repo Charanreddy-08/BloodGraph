@@ -1,0 +1,12 @@
+/// BloodGraph analysis engine: scanner model, JS/TS lexer and extractor, resolver, graph engine,
+/// algorithms, search, impact and architecture rules. Pure: no host capabilities.
+Package {
+    name: "bloodgraph"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "mermaid", source: .Blood }]
+}

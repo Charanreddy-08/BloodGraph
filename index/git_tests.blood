@@ -1,0 +1,225 @@
+namespace bloodgraph.index
+
+test "index: parse_porcelain_z handles modified, staged, untracked, ignored and renames" {
+    let text = " M src/a.ts\0M  b.ts\0MM c d.ts\0R  new name.ts\0old name.ts\0?? ünï/ç.ts\0!! dist/x.js\0A  added.ts\0 D gone.ts\0C  copy.ts\0orig.ts\0"
+    let es = parse_porcelain_z(text)
+    assert es.len() == 9
+    assert es[0] == GitEntry { path: "src/a.ts", unstaged: true, change: .Modified, xy: " M" }
+    assert es[1] == GitEntry { path: "b.ts", staged: true, change: .Modified, xy: "M " }
+    assert es[2] == GitEntry { path: "c d.ts", staged: true, unstaged: true, change: .Modified, xy: "MM" }
+    assert es[3] == GitEntry { path: "new name.ts", old_path: "old name.ts", staged: true, change: .Renamed, xy: "R " }
+    assert es[4] == GitEntry { path: "ünï/ç.ts", unstaged: true, change: .Untracked, xy: "??" }
+    assert es[5] == GitEntry { path: "dist/x.js", change: .Ignored, xy: "!!" }
+    assert es[6].change == .Added
+    assert es[7] == GitEntry { path: "gone.ts", unstaged: true, change: .Deleted, xy: " D" }
+    assert es[8] == GitEntry { path: "copy.ts", old_path: "orig.ts", staged: true, change: .Copied, xy: "C " }
+}
+
+test "index: parse_porcelain_z unmerged codes and junk" {
+    let codes = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
+    for c in codes {
+        let es = parse_porcelain_z("$c conflict.ts\0")
+        assert es.len() == 1
+        assert es[0].change == .Unmerged
+        assert es[0].xy == c
+        assert es[0].staged && es[0].unstaged
+    }
+    assert parse_porcelain_z("").is_empty()
+    assert parse_porcelain_z("garbage\0XY\0").is_empty()
+    // A rename whose source record is missing still yields the entry.
+    let cut = parse_porcelain_z("R  a.ts\0")
+    assert cut.len() == 1
+    assert cut[0].old_path == ""
+}
+
+test "index: parse_name_status_z handles all codes with scores" {
+    let text = "M\0src/a b.ts\0A\0new.ts\0D\0old.ts\0T\0link.ts\0R100\0from.ts\0to dir/tö.ts\0C75\0base.ts\0copy.ts\0U\0c.ts\0X\0weird.ts\0"
+    let es = parse_name_status_z(text)
+    assert es.len() == 7
+    assert es[0] == GitEntry { path: "src/a b.ts", change: .Modified, xy: "M" }
+    assert es[1] == GitEntry { path: "new.ts", change: .Added, xy: "A" }
+    assert es[2] == GitEntry { path: "old.ts", change: .Deleted, xy: "D" }
+    assert es[3] == GitEntry { path: "link.ts", change: .TypeChanged, xy: "T" }
+    assert es[4] == GitEntry { path: "to dir/tö.ts", old_path: "from.ts", change: .Renamed, xy: "R100" }
+    assert es[5] == GitEntry { path: "copy.ts", old_path: "base.ts", change: .Copied, xy: "C75" }
+    assert es[6] == GitEntry { path: "c.ts", change: .Unmerged, xy: "U" }
+    assert parse_name_status_z("").is_empty()
+    assert parse_name_status_z("R100\0only-old.ts\0").is_empty()
+}
+
+test "index: relative_to_scan strips the prefix and drops outside entries" {
+    let es: Vec<GitEntry> = [
+        GitEntry { path: "app/src/a.ts", change: .Modified, xy: " M" },
+        GitEntry { path: "other/b.ts", change: .Modified, xy: " M" },
+        GitEntry { path: "app/c.ts", old_path: "app/old.ts", change: .Renamed, xy: "R " },
+        GitEntry { path: "app/in.ts", old_path: "other/in.ts", change: .Renamed, xy: "R " },
+        GitEntry { path: "other/out.ts", old_path: "app/out.ts", change: .Renamed, xy: "R " },
+        GitEntry { path: "application/x.ts", change: .Added, xy: "A " },
+    ]
+    let r = relative_to_scan(es, "app/")
+    assert r == [
+        GitEntry { path: "src/a.ts", change: .Modified, xy: " M" },
+        GitEntry { path: "c.ts", old_path: "old.ts", change: .Renamed, xy: "R " },
+        GitEntry { path: "in.ts", change: .Added, xy: "R " },
+        GitEntry { path: "out.ts", change: .Deleted, xy: "R " },
+    ]
+    assert relative_to_scan(es, "") == es
+}
+
+test "index: changed_paths sorted unique without ignored" {
+    let es: Vec<GitEntry> = [
+        GitEntry { path: "b.ts", change: .Modified, xy: " M" },
+        GitEntry { path: "a.ts", old_path: "z.ts", change: .Renamed, xy: "R " },
+        GitEntry { path: "b.ts", change: .Modified, xy: "M " },
+        GitEntry { path: "dist/x.js", change: .Ignored, xy: "!!" },
+    ]
+    assert changed_paths(es) == ["a.ts", "b.ts", "z.ts"]
+    assert changed_paths([]).is_empty()
+}
+
+test "index: ref validation rejects options, whitespace and control characters" {
+    assert ix_valid_ref("HEAD")
+    assert ix_valid_ref("main~2")
+    assert ix_valid_ref("origin/feature-x")
+    assert !ix_valid_ref("")
+    assert !ix_valid_ref("-x")
+    assert !ix_valid_ref("--output=/tmp/x")
+    assert !ix_valid_ref("a b")
+    assert !ix_valid_ref("a\tb")
+    assert !ix_valid_ref("a\nb")
+    assert !ix_valid_ref("a\u{7f}")
+}
+
+test "index: git_diff refuses bad refs before running git" {
+    provide { std.sys.Process.Test } {
+        let r1: Option<Vec<GitEntry>> = try git_diff("/nowhere", "-x", "")
+        assert r1.is_none()
+        let r2: Option<Vec<GitEntry>> = try git_diff("/nowhere", "HEAD", "a b")
+        assert r2.is_none()
+        let r3: Option<Vec<GitEntry>> = try git_diff("/nowhere", "", "")
+        assert r3.is_none()
+    }
+}
+
+/// Runs the real git with a fixed identity in `dir`; fails on a nonzero exit.
+priv fn ix_t_git(dir: str, words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    for w in ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", "-C"] {
+        std.sys.arg(mut cmd, w)
+    }
+    std.sys.arg(mut cmd, dir)
+    for w in words { std.sys.arg(mut cmd, w) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn ix_t_entry(es: Vec<GitEntry>, path: str) -> Option<GitEntry> {
+    for e in es {
+        if e.path == path { return .Some(e.clone()) }
+    }
+    .None
+}
+
+test "index: git_status and git_diff against the real git CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ix-git")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text(std.path.join(root, "a.ts"), "export const a = 1\n")?
+        std.sys.write_text(std.path.join(root, "b.ts"), "export const b = 2\n")?
+        std.sys.write_text(std.path.join(root, "c d.ts"), "export const c = 3\n")?
+        ix_t_git(root, ["init", "-q"])?
+        ix_t_git(root, ["add", "-A"])?
+        ix_t_git(root, ["commit", "-q", "-m", "init"])?
+        std.sys.write_text(std.path.join(root, "a.ts"), "export const a = 10\n")?
+        ix_t_git(root, ["mv", "b.ts", "moved.ts"])?
+        std.sys.write_text(std.path.join(root, "new file.ts"), "export const n = 4\n")?
+
+        let info = git_status(root)
+        assert info.is_repo
+        assert info.error == ""
+        assert info.branch == "main"
+        assert info.head.len() == 40
+        assert info.prefix == ""
+        assert info.entries.len() == 3
+        let .Some(a) = ix_t_entry(info.entries, "a.ts") else { assert false; return }
+        assert a.change == .Modified && a.unstaged && !a.staged
+        let .Some(m) = ix_t_entry(info.entries, "moved.ts") else { assert false; return }
+        assert m.change == .Renamed && m.old_path == "b.ts" && m.staged
+        let .Some(n) = ix_t_entry(info.entries, "new file.ts") else { assert false; return }
+        assert n.change == .Untracked
+        assert changed_paths(info.entries) == ["a.ts", "b.ts", "moved.ts", "new file.ts"]
+
+        let d = git_diff(root, "HEAD", "")?
+        assert d == [
+            GitEntry { path: "a.ts", change: .Modified, xy: "M" },
+            GitEntry { path: "moved.ts", old_path: "b.ts", change: .Renamed, xy: "R100" },
+        ]
+        let unknown: Option<Vec<GitEntry>> = try git_diff(root, "no-such-ref", "")
+        assert unknown.is_none()
+
+        // A subdirectory scan sees a prefix.
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        let sub = git_status(std.path.join(root, "sub"))
+        assert sub.is_repo
+        assert sub.prefix == "sub/"
+    }
+}
+
+test "index: git_status outside a repository is not a repo and does not fail" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ix-nogit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let info = git_status(std.r#test.TempDir.path(td))
+        assert !info.is_repo
+        assert !info.error.is_empty()
+        assert info.entries.is_empty()
+        let missing = git_status(std.path.join(std.r#test.TempDir.path(td), "missing"))
+        assert !missing.is_repo
+    }
+}
+
+test "index: relative_to_scan accepts a prefix without trailing slash" {
+    let es: Vec<GitEntry> = [
+        GitEntry { path: "app/a.ts", change: .Modified, xy: " M" },
+        GitEntry { path: "application/x.ts", change: .Added, xy: "A " },
+        GitEntry { path: "app", change: .Deleted, xy: " D" },
+    ]
+    assert relative_to_scan(es, "app") == [GitEntry { path: "a.ts", change: .Modified, xy: " M" }]
+}
+
+test "index: parse_porcelain_z rename with worktree change and truncated junk" {
+    let es = parse_porcelain_z("RM b.ts\0a.ts\0 M\0M  \0?? x\0trailing-no-nul")
+    assert es == [
+        GitEntry { path: "b.ts", old_path: "a.ts", staged: true, unstaged: true, change: .Renamed, xy: "RM" },
+        GitEntry { path: "x", unstaged: true, change: .Untracked, xy: "??" },
+    ]
+    assert parse_name_status_z("M\0").is_empty()
+    assert parse_name_status_z("M").is_empty()
+    assert parse_name_status_z("\0\0\0").is_empty()
+}
+
+test "index: git_diff ignores a repository diff.relative setting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ix-git")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let sub = std.path.join(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(sub, "a.ts"), "1\n")?
+        std.sys.write_text(std.path.join(root, "top.ts"), "1\n")?
+        ix_t_git(root, ["init", "-q"])?
+        ix_t_git(root, ["add", "-A"])?
+        ix_t_git(root, ["commit", "-q", "-m", "init"])?
+        ix_t_git(root, ["config", "diff.relative", "true"])?
+        std.sys.write_text(std.path.join(sub, "a.ts"), "2\n")?
+        std.sys.write_text(std.path.join(root, "top.ts"), "2\n")?
+        let d = git_diff(sub, "HEAD", "")?
+        assert d == [
+            GitEntry { path: "sub/a.ts", change: .Modified, xy: "M" },
+            GitEntry { path: "top.ts", change: .Modified, xy: "M" },
+        ]
+        let info = git_status(sub)
+        assert info.prefix == "sub/"
+        assert changed_paths(relative_to_scan(d, info.prefix)) == ["a.ts"]
+    }
+}

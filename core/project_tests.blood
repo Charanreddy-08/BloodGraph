@@ -1,0 +1,150 @@
+namespace bloodgraph
+
+test "resolver: tsconfig sample with comments" {
+    let text = """
+{
+  // Path aliases resolved by BloodGraph's TypeScript resolver.
+  "compilerOptions": {
+    "target": "ES2022",
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": ["src/shared/*"],
+      "@db": ["src/database/index.ts"]
+    }
+  },
+  "include": ["src"]
+}
+"""
+    let t = parse_tsconfig(text, "")
+    assert t.errors.is_empty()
+    assert t.base_url == .Some("")
+    assert t.aliases == [PathAlias { pattern: "@shared/*", targets: ["src/shared/*"] }, PathAlias { pattern: "@db", targets: ["src/database/index.ts"] }]
+    assert t.extends == ""
+}
+
+test "resolver: tsconfig block comments trailing commas and urls in strings" {
+    let text = """
+/* header
+   comment */
+{
+  "extends": "./base.json", // parent
+  "compilerOptions": {
+    "baseUrl": "./src", /* inline */
+    "paths": { "~/*": ["app/*", "gen/*",], },
+    "x": "https://example.com/a//b",
+  },
+}
+"""
+    let t = parse_tsconfig(text, "web")
+    assert t.errors.is_empty()
+    assert t.extends == "web/base.json"
+    assert t.base_url == .Some("web/src")
+    assert t.aliases == [PathAlias { pattern: "~/*", targets: ["web/src/app/*", "web/src/gen/*"] }]
+}
+
+test "resolver: tsconfig paths without baseUrl are relative to config dir" {
+    let t = parse_tsconfig("{\"compilerOptions\":{\"paths\":{\"@a\":[\"./lib/a.ts\"]}}}", "pkg")
+    assert t.errors.is_empty()
+    assert t.base_url == .None
+    assert t.aliases == [PathAlias { pattern: "@a", targets: ["pkg/lib/a.ts"] }]
+}
+
+test "resolver: tsconfig missing compilerOptions and package extends" {
+    let t = parse_tsconfig("{ \"extends\": \"@tsconfig/node18/tsconfig.json\" }", "")
+    assert t.errors.is_empty()
+    assert t.extends == "@tsconfig/node18/tsconfig.json"
+    assert t.base_url == .None
+    assert t.aliases.is_empty()
+}
+
+test "resolver: tsconfig invalid input reports errors" {
+    let bad = parse_tsconfig("{ \"compilerOptions\": { ", "")
+    assert bad.errors.len() == 1
+    assert bad.errors[0].starts_with("invalid JSON")
+    assert parse_tsconfig("", "").errors.len() == 1
+    assert parse_tsconfig("[1, 2]", "").errors == ["expected a JSON object at the top level"]
+    let typed = parse_tsconfig("{\"compilerOptions\":{\"baseUrl\":3,\"paths\":{\"a\":\"x\",\"b\":[\"../../up\"]}}}", "")
+    assert typed.errors.len() == 3
+    assert typed.aliases == [PathAlias { pattern: "a" }, PathAlias { pattern: "b" }]
+}
+
+test "resolver: package json entries" {
+    let text = """
+{
+  "name": "@acme/ui",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.cjs" }, "./package.json": "./package.json" },
+  "types": "./dist/index.d.ts",
+  "module": "dist/index.mjs",
+  "main": "./dist/index.cjs"
+}
+"""
+    let p = parse_package_json(text, "packages/ui")
+    assert p.errors.is_empty()
+    assert p.name == "@acme/ui"
+    assert p.entries == ["packages/ui/dist/index.d.ts", "packages/ui/dist/index.mjs", "packages/ui/dist/index.cjs"]
+}
+
+test "resolver: package json export forms" {
+    assert parse_package_json("{\"exports\":\"./a.js\",\"main\":\"b.js\"}", "").entries == ["a.js", "b.js"]
+    // Conditions at top level, nested conditions, default and unknown conditions.
+    let nested = parse_package_json("{\"exports\":{\"node\":\"./n.js\",\"import\":{\"types\":\"./i.d.ts\",\"default\":\"./i.js\"},\"default\":\"./d.js\"}}", "p")
+    assert nested.entries == ["p/i.d.ts", "p/i.js", "p/d.js", "p/n.js"]
+    // Only subpaths other than "." -> no entry from exports.
+    assert parse_package_json("{\"exports\":{\"./x\":\"./x.js\"},\"typings\":\"t.d.ts\"}", "").entries == ["t.d.ts"]
+    assert parse_package_json("{\"name\":\"x\"}", "").entries.is_empty()
+}
+
+test "resolver: package json workspaces both forms" {
+    assert parse_package_json("{\"workspaces\":[\"packages/*\",\"apps/web\"]}", "").workspaces == ["packages/*", "apps/web"]
+    assert parse_package_json("{\"workspaces\":{\"packages\":[\"libs/*\"],\"nohoist\":[\"x\"]}}", "").workspaces == ["libs/*"]
+    assert parse_package_json("{\"workspaces\":\"bad\"}", "").errors.len() == 1
+}
+
+test "resolver: package json deps sorted unique" {
+    let text = "{\"dependencies\":{\"zod\":\"3\",\"express\":\"4\"},\"devDependencies\":{\"vitest\":\"1\",\"zod\":\"3\"},\"peerDependencies\":{\"react\":\"18\"},\"optionalDependencies\":{\"fsevents\":\"2\"},}"
+    let p = parse_package_json(text, "")
+    assert p.errors.is_empty()
+    assert p.deps == ["express", "fsevents", "react", "vitest", "zod"]
+}
+
+test "resolver: package json invalid" {
+    let p = parse_package_json("{ name: x }", "")
+    assert p.errors.len() == 1
+    assert p.name == ""
+    assert p.entries.is_empty()
+}
+
+test "resolver: jsonc keeps comment markers inside strings" {
+    let text = "{\"compilerOptions\":{\"paths\":{\"a\\\"//b\":[\"x/*\"]}, /* c */ \"baseUrl\":\"./s/*n*/\"}}"
+    let t = parse_tsconfig(text, "")
+    assert t.errors.is_empty()
+    assert t.base_url == .Some("s/*n*")
+    assert t.aliases == [PathAlias { pattern: "a\"//b", targets: ["s/*n*/x/*"] }]
+}
+
+test "resolver: jsonc malformed comments report errors" {
+    assert parse_tsconfig("{ \"a\": 1 /* never closed", "").errors.len() == 1
+    assert parse_tsconfig("/", "").errors.len() == 1
+    assert parse_tsconfig("{ \"a\": \"unterminated }", "").errors.len() == 1
+    assert parse_package_json("{\"a\" 1}", "").errors.len() == 1
+}
+
+test "resolver: tsconfig extends array and escaping paths" {
+    let t = parse_tsconfig("{\"extends\":[\"./a.json\",\"./b.json\"]}", "web")
+    assert t.extends == "web/a.json" && t.errors.is_empty()
+    let up = parse_tsconfig("{\"extends\":\"../../x.json\",\"compilerOptions\":{\"baseUrl\":\"../..\"}}", "web")
+    assert up.extends == "" && up.base_url == .None && up.errors.len() == 2
+    assert parse_tsconfig("{\"extends\":5}", "").errors == ["extends: expected a string"]
+}
+
+test "resolver: package json odd exports and deep nesting" {
+    assert parse_package_json("{\"exports\":null,\"main\":\"m.js\"}", "").entries == ["m.js"]
+    assert parse_package_json("{\"exports\":{\".\":[{\"import\":\"./a.mjs\"},\"./b.js\"]}}", "").entries == ["a.mjs", "b.js"]
+    assert parse_package_json("{\"exports\":{\".\":7},\"main\":\"./m.js\"}", "").entries == ["m.js"]
+    // Deep condition nesting is cut off rather than recursing without bound.
+    let deep: str = "\"./deep.js\""
+    for _ in 0..40 { deep = "{\"node\":$deep}" }
+    let p = parse_package_json("{\"exports\":$deep,\"main\":\"./m.js\"}", "")
+    assert p.errors.is_empty() && p.entries == ["m.js"]
+    assert parse_package_json("{\"dependencies\":[\"x\"]}", "").errors == ["dependencies: expected an object"]
+}

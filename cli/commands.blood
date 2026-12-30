@@ -1,0 +1,254 @@
+/// Command implementations. Each returns its output text and exit code, so tests can run the
+/// whole CLI against a temporary repository without capturing standard output.
+namespace bloodgraph.cli
+
+/// What a command printed and how the process should exit.
+pub struct Outcome {
+    pub text: str
+    pub code: u8 = 0
+    /// An error message (stderr) rather than a report (stdout).
+    pub error: bool = false
+}
+
+/// A problem worth a message and an exit code (2: usage, 3: unreadable input).
+@derive(Show)
+pub struct CliError {
+    pub message: str
+    pub code: u8
+}
+
+priv fn usage(msg: str) -> CliError { CliError { message: msg.clone(), code: 2 } }
+priv fn io_err(msg: str) -> CliError { CliError { message: msg.clone(), code: 3 } }
+
+/// The analysed repository: graph plus what commands need around it.
+pub struct Loaded {
+    pub root: str
+    pub name: str
+    pub graph: bloodgraph.Graph
+    pub total_files: u64
+    pub stats: Option<bloodgraph.index.IndexStats> = .None
+}
+
+/// Indexes (incrementally) or just loads the stored index for `root`.
+pub fn load(root: str, refresh: bool, full: bool) -> Loaded needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    if !(std.sys.Fs.exists(root) ?? false) { fail io_err("repository '$root' does not exist") }
+    let dbp = bloodgraph.index.prepare_index_dir(root) catch {
+        std.sys.IoError { .. } => fail io_err("cannot create the index directory for '$root'")
+        bloodgraph.index.StoreError { msg } => fail io_err(msg)
+    }
+    try {
+        provide { sql.sqlite.Open(dbp, .{}) } {
+            if refresh || full {
+                let r = bloodgraph.index.index_repo(root, bloodgraph.index.IndexOptions { full })?
+                Loaded { root: root.clone(), name: r.project.name.clone(), graph: r.graph, total_files: r.scan.total_files, stats: .Some(r.stats) }
+            } else {
+                bloodgraph.index.store_open()?
+                let g = bloodgraph.index.load_graph()?
+                if g.nodes.is_empty() { fail bloodgraph.index.StoreError { msg: "no index yet; run without --no-refresh" } }
+                let total = std.num.parse_u64(bloodgraph.index.get_meta("total_files")? ?? "0") ?? 0
+                Loaded { root: root.clone(), name: bloodgraph.index.repo_name(root), graph: g, total_files: total }
+            }
+        }
+    } catch {
+        bloodgraph.index.StoreError { msg } => fail io_err(msg)
+        _ => fail io_err("the index database at $dbp could not be used (delete it to rebuild)")
+    }
+}
+
+priv fn file_node(l: Loaded, path: str) -> u64 fails { CliError } {
+    let p = bloodgraph.normalize_path(path.replace("\\", "/")) ?? path.clone()
+    if l.graph.file(p) is .Some(n) { return n }
+    fail usage("'$path' is not an indexed source file of ${l.root}")
+}
+
+priv fn label(g: bloodgraph.Graph, n: u64) -> str {
+    let node = g.nodes[n]
+    if node.path.is_empty() { node.name.clone() } else { node.path.clone() }
+}
+
+@derive(std.Json)
+priv struct JList { items: Vec<str> }
+
+priv fn list_out(move items: Vec<str>, json: bool, empty: str) -> str {
+    if json { return "${std.json.encode(JList { items })}\n" }
+    if items.is_empty() { return "$empty\n" }
+    "${std.text.join(items, "\n")}\n"
+}
+
+pub fn cmd_index(l: Loaded, json: bool) -> Outcome {
+    let s = l.stats ?? bloodgraph.index.IndexStats {}
+    if json {
+        return Outcome { text: "${bloodgraph.metrics_json(bloodgraph.compute_metrics(l.graph, l.total_files), l.graph)}\n" }
+    }
+    let rec = if s.recovered { " (recovered from an interrupted run: full rebuild)" } else { "" }
+    Outcome { text: "indexed ${l.name}: ${s.source_files} source files (${s.parsed} parsed, ${s.reused} reused, ${s.removed} removed, ${s.skipped} skipped), ${l.graph.node_count()} nodes, ${l.graph.edge_count()} edges, ${s.diagnostics} diagnostics$rec\n" }
+}
+
+pub fn cmd_stats(l: Loaded, json: bool) -> Outcome {
+    let g = l.graph
+    let m = bloodgraph.compute_metrics(g, l.total_files)
+    if json { return Outcome { text: "${bloodgraph.metrics_json(m, g)}\n" } }
+    let t = ""
+    t.push("${l.name}\n")
+    t.push("  files            ${m.total_files} total, ${m.source_files} indexed source files\n")
+    t.push("  symbols          ${m.symbols}\n")
+    t.push("  edges            ${m.edges} (${m.dep_edges} dependency edges)\n")
+    t.push("  externals        ${m.externals}\n")
+    t.push("  unresolved       ${m.unresolved_imports} imports (${m.ambiguous_imports} ambiguous)\n")
+    t.push("  cycles           ${m.cycle_groups} groups, ${m.files_in_cycles} files\n")
+    t.push("  max depth        ${m.max_depth}\n")
+    if !m.most_depended.is_empty() {
+        t.push("most depended-on:\n")
+        for r in m.most_depended { t.push("  ${r.value}  ${label(g, r.node)}\n") }
+    }
+    if !m.most_coupled.is_empty() {
+        t.push("most coupled (fan-in + fan-out):\n")
+        for r in m.most_coupled { t.push("  ${r.value}  ${label(g, r.node)}\n") }
+    }
+    Outcome { text: t }
+}
+
+pub fn cmd_search(l: Loaded, query: str, kinds: Vec<str>, limit: u64, json: bool) -> Outcome fails { CliError } {
+    let f = bloodgraph.SearchFilter { limit }
+    for k in kinds {
+        let .Some(kind) = bloodgraph.search_kinds_of(k) else { fail usage("unknown kind '$k'") }
+        f.kinds.push(kind)
+    }
+    let ix = bloodgraph.SearchIndex.build(l.graph)
+    let hits = ix.query(query, f)
+    if json {
+        return Outcome { text: list_out([ "${bloodgraph.NodeKind.label(h.kind)}\t${h.label}\t${h.detail}" for h in hits ], true, "") }
+    }
+    let lines: Vec<str> = [ "${bloodgraph.NodeKind.label(h.kind)}  ${h.label}${if h.detail.is_empty() { "" } else { "  (${h.detail})" }}" for h in hits ]
+    Outcome { text: list_out(lines, false, "no matches for '$query'") }
+}
+
+pub fn cmd_neighbours(l: Loaded, file: str, reverse: bool, transitive: bool, json: bool) -> Outcome fails { CliError } {
+    let n = file_node(l, file)?
+    let g = l.graph
+    let ids = if transitive { bloodgraph.transitive(g, n, bloodgraph.DEP_EDGES, reverse) } else if reverse { g.sources(n, bloodgraph.DEP_EDGES) } else { g.targets(n, bloodgraph.DEP_EDGES) }
+    let out: Vec<str> = []
+    for id in ids {
+        let node = g.nodes[id]
+        // symbol nodes (reached via Exports) share their file's path: list files only
+        if node.kind != .File && node.kind != .External && node.kind != .Unresolved { continue }
+        let tag = match node.kind {
+            .External => "  [external]"
+            .Unresolved => "  [unresolved]"
+            _ => ""
+        }
+        out.push("${label(g, id)}$tag")
+    }
+    out.sort()
+    let what = if reverse { "dependents" } else { "dependencies" }
+    Outcome { text: list_out(out, json, "no $what") }
+}
+
+pub fn cmd_path(l: Loaded, from: str, to: str, json: bool) -> Outcome fails { CliError } {
+    let a = file_node(l, from)?
+    let b = file_node(l, to)?
+    let .Some(p) = bloodgraph.shortest_path(l.graph, a, b, bloodgraph.DEP_EDGES) else {
+        return Outcome { text: list_out([], json, "no dependency path from $from to $to") }
+    }
+    let items: Vec<str> = [label(l.graph, n) for n in p]
+    if json { return Outcome { text: list_out(items, true, "") } }
+    Outcome { text: "${std.text.join(items, " -> ")}\n" }
+}
+
+pub fn cmd_cycles(l: Loaded, fail_on: bool, json: bool) -> Outcome {
+    let g = l.graph
+    let file_cycles: Vec<Vec<u64>> = []
+    for c in bloodgraph.cycles(g, bloodgraph.DEP_EDGES) {
+        if g.nodes[c[0]].kind == .File { file_cycles.push(c.clone()) }
+    }
+    let lines: Vec<str> = []
+    for c in file_cycles {
+        lines.push(std.text.join([label(g, n) for n in bloodgraph.cycle_path(g, c, bloodgraph.DEP_EDGES)], " -> "))
+    }
+    let code: u8 = if fail_on && !file_cycles.is_empty() { 1 } else { 0 }
+    if json { return Outcome { text: list_out(lines, true, ""), code } }
+    let head = "${file_cycles.len()} circular dependency group(s)\n"
+    if lines.is_empty() { return Outcome { text: "no circular dependencies\n", code } }
+    Outcome { text: "$head${std.text.join(lines, "\n")}\n", code }
+}
+
+/// Changed files from explicit paths, a git base, or the working tree.
+pub fn changed_files(root: str, files: Vec<str>, base: Option<str>, head: Option<str>) -> (Vec<str>, str) needs { std.sys.Process } fails { CliError } {
+    // Same normalization as file_node: `./src/a.ts` and `src\\a.ts` name `src/a.ts`.
+    if !files.is_empty() {
+        let norm: Vec<str> = [bloodgraph.normalize_path(f.replace("\\", "/")) ?? f.clone() for f in files.clone()]
+        return (norm, "explicit files")
+    }
+    let info = bloodgraph.index.git_status(root)
+    if !info.is_repo { fail io_err("not a git repository (${info.error}); pass --file instead") }
+    if base is .Some(b) {
+        let h = head ?? ""
+        let entries = bloodgraph.index.git_diff(root, b, h) catch { bloodgraph.index.GitError { msg } => fail io_err("git diff failed: $msg") }
+        let rel = bloodgraph.index.relative_to_scan(entries, info.prefix)
+        let what = if h.is_empty() { "$b..working tree" } else { "$b..$h" }
+        return (bloodgraph.index.changed_paths(rel), what)
+    }
+    // A failed `git status` must not read as "no changes".
+    if !info.error.is_empty() { fail io_err(info.error) }
+    let rel = bloodgraph.index.relative_to_scan(info.entries, info.prefix)
+    (bloodgraph.index.changed_paths(rel), "working tree on ${info.branch}")
+}
+
+pub fn cmd_impact(l: Loaded, changed: Vec<str>, what: str, markdown: bool, json: bool) -> Outcome {
+    let g = l.graph
+    let imp = bloodgraph.analyze_impact(g, changed)
+    if json { return Outcome { text: "${bloodgraph.impact_json(g, imp)}\n" } }
+    if markdown { return Outcome { text: bloodgraph.report_impact(g, imp, "Impact of $what") } }
+    let t = "Potential static dependency impact — not guaranteed runtime breakage.\nsource: $what\n"
+    t.push("changed (${imp.changed.len()}):\n")
+    for n in imp.changed { t.push("  ${label(g, n)}\n") }
+    for m in imp.missing { t.push("  $m  (not an indexed source file)\n") }
+    t.push("direct dependents (${imp.direct.len()}):\n")
+    for n in imp.direct { t.push("  ${label(g, n)}\n") }
+    t.push("transitive dependents (${imp.transitive.len()}):\n")
+    for p in imp.paths {
+        if p.path.len() > 2 { t.push("  ${label(g, p.target)}   via ${std.text.join([label(g, x) for x in p.path], " -> ")}\n") }
+    }
+    Outcome { text: t }
+}
+
+pub fn cmd_validate(l: Loaded, rules_path: str, markdown: bool, json: bool) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let textopt: Option<str> = try std.sys.Fs.read_text(rules_path)
+    let .Some(text) = textopt else { fail io_err("cannot read rules file '$rules_path'") }
+    let rules = bloodgraph.parse_rules(text) catch { bloodgraph.RuleError { line, msg } => fail usage("$rules_path:$line: $msg") }
+    let g = l.graph
+    let vs = bloodgraph.validate(g, rules)
+    let errors: u64 = 0
+    for v in vs { if v.severity == .Error { errors += 1 } }
+    let code: u8 = if errors > 0 { 1 } else { 0 }
+    if json { return Outcome { text: "${bloodgraph.violations_json(g, vs)}\n", code } }
+    if markdown { return Outcome { text: bloodgraph.report_violations(g, vs), code } }
+    if vs.is_empty() { return Outcome { text: "all ${rules.len()} rules pass\n" } }
+    let t = ""
+    for v in vs {
+        let loc = if v.loc.line > 0u32 { ":${v.loc.line}" } else { "" }
+        t.push("${bloodgraph.Severity.label(v.severity)}: ${v.rule}\n  ${label(g, v.from)}$loc: ${v.detail}\n")
+    }
+    t.push("${vs.len()} violation(s), $errors at error severity\n")
+    Outcome { text: t, code }
+}
+
+pub fn cmd_export(l: Loaded, format: str, full: bool, rules_path: str) -> Outcome needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let g = l.graph
+    let text = match format {
+        "json" => "${bloodgraph.export_json(g)}\n"
+        "dot" => bloodgraph.export_dot(g, !full)
+        "mermaid" => bloodgraph.export_mermaid(g, !full)
+        "markdown" => {
+            let m = bloodgraph.compute_metrics(g, l.total_files)
+            bloodgraph.report_markdown(g, l.name, m, bloodgraph.cycles(g, bloodgraph.DEP_EDGES))
+        }
+        "impact" => {
+            let (changed, what) = changed_files(l.root, [], .None, .None)?
+            bloodgraph.report_impact(g, bloodgraph.analyze_impact(g, changed), "Impact of $what")
+        }
+        "violations" => cmd_validate(l, rules_path, true, false)?.text
+        _ => fail usage("unknown format '$format' (json, dot, mermaid, markdown, impact, violations)")
+    }
+    Outcome { text }
+}

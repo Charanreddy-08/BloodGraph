@@ -1,0 +1,575 @@
+namespace bloodgraph
+
+priv fn lx_ikind(k: ImportKind) -> str {
+    match k {
+        .Static => "static"
+        .SideEffect => "side"
+        .Dynamic => "dynamic"
+        .Require => "require"
+        .ReExport => "reexport"
+        .ReExportAll => "reexportall"
+        .ImportEquals => "equals"
+    }
+}
+
+/// `kind spec names->locals [type] @line` per import.
+priv fn lx_imps(f: FileFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in f.imports {
+        let s = "${lx_ikind(r.kind)} ${r.spec} ${std.text.join(r.names, ",")}->${std.text.join(r.locals, ",")}"
+        if r.type_only { s.push(" type") }
+        s.push(" @${r.loc.line}")
+        out.push(s)
+    }
+    out
+}
+
+/// `name<-local from [type] @line` per export.
+priv fn lx_exps(f: FileFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in f.exports {
+        let s = e.name.clone()
+        if e.local != "" { s.push("<-${e.local}") }
+        if e.from != "" { s.push(" from ${e.from}") }
+        if e.type_only { s.push(" type") }
+        s.push(" @${e.loc.line}")
+        out.push(s)
+    }
+    out
+}
+
+priv fn lx_skind(k: SymbolKind) -> str {
+    match k {
+        .Function => "fn"
+        .Class => "class"
+        .Interface => "iface"
+        .TypeAlias => "type"
+        .Enum => "enum"
+        .Method => "method"
+        .Constant => "const"
+        .Variable => "var"
+        .Namespace => "ns"
+    }
+}
+
+/// `kind [parent.]name @line [exp] [default] [ext=a,b] [impl=c]` per symbol.
+priv fn lx_syms(f: FileFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in f.symbols {
+        let t = "${lx_skind(s.kind)} "
+        if s.parent != "" { t.push("${s.parent}.") }
+        t.push("${s.name} @${s.loc.line}")
+        if s.exported { t.push(" exp") }
+        if s.default_export { t.push(" default") }
+        if s.extends.len() > 0 { t.push(" ext=${std.text.join(s.extends, ",")}") }
+        if s.implements.len() > 0 { t.push(" impl=${std.text.join(s.implements, ",")}") }
+        out.push(t)
+    }
+    out
+}
+
+/// `caller>callee @line` per call.
+priv fn lx_calls(f: FileFacts) -> Vec<str> {
+    [ "${c.caller}>${c.callee} @${c.loc.line}" for c in f.calls ]
+}
+
+priv fn lx_diags(f: FileFacts) -> Vec<str> { [d.msg.clone() for d in f.diagnostics] }
+
+priv fn lx_ts(src: str) -> FileFacts { extract("a.ts", .TypeScript, src) }
+
+test "lexer: static import forms" {
+    let f = lx_ts(r#"import d from "m1";
+import {a, b as c} from "m2";
+import d2, {a2} from 'm3';
+import d3, * as ns from "m4";
+import * as ns2 from "m5";
+import "m6";
+import {} from "m7";
+import { default as dd, "x-y" as xy } from "m8"
+"#)
+    assert lx_imps(f) == [
+        "static m1 default->d @1",
+        "static m2 a,b->a,c @2",
+        "static m3 default,a2->d2,a2 @3",
+        "static m4 default,*->d3,ns @4",
+        "static m5 *->ns2 @5",
+        "side m6 -> @6",
+        "static m7 -> @7",
+        "static m8 default,x-y->dd,xy @8",
+    ]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: type-only imports" {
+    let f = lx_ts(r#"import type {A} from "t1"
+import {type B, C} from "t2"
+import {type D, type E as F} from "t3"
+import type G from "t4"
+import type * as H from "t5"
+import type from "t6"
+"#)
+    assert lx_imps(f) == [
+        "static t1 A->A type @1",
+        "static t2 B,C->B,C @2",
+        "static t3 D,E->D,F type @3",
+        "static t4 default->G type @4",
+        "static t5 *->H type @5",
+        "static t6 default->type @6",
+    ]
+}
+
+test "lexer: re-exports" {
+    let f = lx_ts(r#"export {a, b as c} from "r1";
+export * from "r2";
+export * as ns from "r3";
+export type {T} from "r4";
+export { default } from "r5";
+export { default as Btn, type P } from "r6";
+"#)
+    assert lx_imps(f) == [
+        "reexport r1 a,b->a,c @1",
+        "reexportall r2 *-> @2",
+        "reexport r3 *->ns @3",
+        "reexport r4 T->T type @4",
+        "reexport r5 default->default @5",
+        "reexport r6 default,P->Btn,P @6",
+    ]
+    assert lx_exps(f) == [
+        "a from r1 @1",
+        "c<-b from r1 @1",
+        "* from r2 @2",
+        "ns from r3 @3",
+        "T from r4 type @4",
+        "default from r5 @5",
+        "Btn<-default from r6 @6",
+        "P from r6 type @6",
+    ]
+}
+
+test "lexer: require, import equals, dynamic import and import.meta" {
+    let f = lx_ts(r#"import fs = require("fs");
+const path = require('path');
+function load(name) {
+  const m = require("./m/" + name);
+  if (x) { return import("./lazy").then(r => r.default) }
+  const u = import.meta.url;
+  return import(`./tpl`);
+}
+import data from "./data.json" with { type: "json" };
+import cfg from "./cfg.json" assert { type: "json" }
+import(name)
+"#)
+    assert lx_imps(f) == [
+        "equals fs *->fs @1",
+        "require path -> @2",
+        "dynamic ./lazy -> @5",
+        "dynamic ./tpl -> @7",
+        "static ./data.json default->data @9",
+        "static ./cfg.json default->cfg @10",
+    ]
+    assert lx_diags(f) == ["dynamic import with non-literal specifier"]
+    assert f.diagnostics[0].loc == Loc { line: 11u32, col: 1u32 }
+    assert lx_syms(f) == ["const path @2", "fn load @3"]
+}
+
+test "lexer: exported declarations of every kind" {
+    let f = lx_ts(r#"export function f1() {}
+export async function f2() {}
+export function* f3() {}
+export class C1 {}
+export abstract class C2 {}
+export const k1 = 1, k2 = 2;
+export let { a, b: bb, c = 3, ...rest } = obj;
+export var [x1, , x2] = arr;
+export interface I1 {}
+export type T1 = string;
+export enum E1 { A }
+export const enum E2 { B }
+export namespace N1 { export const z = 1 }
+export declare function d1(): void;
+export declare const d2: number;
+"#)
+    assert lx_syms(f) == [
+        "fn f1 @1 exp", "fn f2 @2 exp", "fn f3 @3 exp", "class C1 @4 exp", "class C2 @5 exp",
+        "const k1 @6 exp", "const k2 @6 exp",
+        "var a @7 exp", "var bb @7 exp", "var c @7 exp", "var rest @7 exp",
+        "var x1 @8 exp", "var x2 @8 exp",
+        "iface I1 @9 exp", "type T1 @10 exp", "enum E1 @11 exp", "enum E2 @12 exp",
+        "ns N1 @13 exp", "fn d1 @14 exp", "const d2 @15 exp",
+    ]
+    assert lx_exps(f) == [
+        "f1 @1", "f2 @2", "f3 @3", "C1 @4", "C2 @5", "k1 @6", "k2 @6",
+        "a @7", "bb @7", "c @7", "rest @7", "x1 @8", "x2 @8",
+        "I1 @9", "T1 @10", "E1 @11", "E2 @12", "N1 @13", "d1 @14", "d2 @15",
+    ]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: export default forms" {
+    assert lx_syms(lx_ts("export default function f() {}")) == ["fn f @1 exp default"]
+    assert lx_exps(lx_ts("export default function f() {}")) == ["default<-f @1"]
+    assert lx_syms(lx_ts("export default class C extends B {}")) == ["class C @1 exp default ext=B"]
+    assert lx_syms(lx_ts("export default async function () {}")) == ["fn default @1 exp default"]
+    assert lx_exps(lx_ts("export default function () {}")) == ["default @1"]
+    assert lx_syms(lx_ts("export default class {}")) == ["class default @1 exp default"]
+    let e = lx_ts("export default connect(map)(App);")
+    assert lx_exps(e) == ["default @1"]
+    assert lx_calls(e) == [">connect @1"]
+    assert lx_syms(e).is_empty()
+    let g = lx_ts("function App() {}\nexport default App;")
+    assert lx_exps(g) == ["default<-App @2"]
+    assert lx_syms(g) == ["fn App @1 exp default"]
+}
+
+test "lexer: local export lists mark symbols" {
+    let f = lx_ts("function a() {}\nconst b = 1\nclass C {}\nexport { a, b as bee, C as default }\nexport type { C as CT }")
+    assert lx_exps(f) == ["a @4", "bee<-b @4", "default<-C @4", "CT<-C type @5"]
+    assert lx_syms(f) == ["fn a @1 exp", "const b @2 exp", "class C @3 exp default"]
+    assert f.imports.is_empty()
+}
+
+test "lexer: commonjs exports" {
+    let f = extract("a.js", .JavaScript, "function go() {}\nmodule.exports = go;\nexports.helper = function () {};\nmodule.exports.other = 1\nif (x) { exports.inner = 2 }")
+    assert lx_exps(f) == ["default<-go @2", "helper @3", "other @4"]
+    assert lx_syms(f) == ["fn go @1 exp default"]
+}
+
+test "lexer: top-level symbols with kinds and lines" {
+    let f = lx_ts(r#"function plain(a, b) { return a + b }
+async function asy() {}
+function* gen() {}
+class K extends ns.Base implements I1, ns.I2<T> {}
+abstract class Abs<T> extends Base<T> {}
+interface IA extends IB, ns.IC { m(): void; p: string }
+type Alias<T> = { a: T } | null
+enum Color { Red, Green }
+namespace Outer.Inner { function hidden() {} }
+module Legacy { }
+declare module "ambient" { }
+const K1 = 1
+let v1 = 2, v2
+var v3
+const arrow = (x: number): number => x * 2
+const fnExpr = function () {}
+const asyncArrow = async x => x
+let single = y => y
+const notFn = (1 + 2)
+"#)
+    assert lx_syms(f) == [
+        "fn plain @1", "fn asy @2", "fn gen @3",
+        "class K @4 ext=ns.Base impl=I1,ns.I2",
+        "class Abs @5 ext=Base",
+        "iface IA @6 ext=IB,ns.IC",
+        "type Alias @7", "enum Color @8", "ns Outer.Inner @9", "ns Legacy @10", "ns ambient @11",
+        "const K1 @12", "var v1 @13", "var v2 @13", "var v3 @14",
+        "fn arrow @15", "fn fnExpr @16", "fn asyncArrow @17", "fn single @18", "const notFn @19",
+    ]
+    assert f.lines == 19
+}
+
+test "lexer: class members, methods and decorators" {
+    let f = lx_ts(r#"@Component({ selector: "x" })
+export class Svc extends Base {
+  @Input() name: string;
+  private count = 0;
+  static instances: Svc[] = [];
+  #secret = 1;
+  constructor(private dep: Dep) { super(dep); this.init(); }
+  @HostListener("click", ["$event"])
+  async load(id: string): Promise<void> { await this.dep.fetch(id); }
+  get value(): number { return this.count }
+  set value(v: number) { this.count = v }
+  static create() { return new Svc(make()) }
+  *items() {}
+  #hidden() { helper() }
+  handle = (e: Event) => { this.onEvent(e) }
+  typed: Handler = async () => { go() }
+  get() { return 1 }
+  static { boot() }
+  [Symbol.iterator]() {}
+}
+"#)
+    assert lx_syms(f) == [
+        "class Svc @2 exp ext=Base",
+        "method Svc.load @9", "method Svc.value @10", "method Svc.create @12", "method Svc.items @13",
+        "method Svc.#hidden @14", "method Svc.handle @15", "method Svc.typed @16", "method Svc.get @17",
+    ]
+    assert lx_calls(f) == [
+        "Svc>this.init @7",
+        "Svc.load>this.dep.fetch @9",
+        "Svc.create>Svc @12", "Svc.create>make @12",
+        "Svc.#hidden>helper @14",
+        "Svc.handle>this.onEvent @15",
+        "Svc.typed>go @16",
+        "Svc>boot @18",
+    ]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: decorated top-level class without export" {
+    let f = lx_ts("@a.b @c() @d({x: [1, 2]})\nclass D { @e m() {} }\nfunction after() {}")
+    assert lx_syms(f) == ["class D @2", "method D.m @2", "fn after @3"]
+    assert f.calls.is_empty()
+}
+
+test "lexer: calls with callers" {
+    let f = lx_ts(r#"init();
+const svc = new Service(cfg);
+const x = new api.Client().connect();
+function run(a) {
+  if (a) { log.info("x"); }
+  for (const i of list) { step?.(i); obj?.method(i); }
+  while (go()) {}
+  switch (k) { case 1: break }
+  try {} catch (e) { report(e) }
+  const inner = function named() { deep(); };
+  return parse<Config>(a) + typeof fn(a);
+}
+const handler = async (req) => { await db.query(req); };
+const obj = { method() { notACall(); }, other: () => called() };
+super.x; import.meta;
+"#)
+    assert lx_calls(f) == [
+        ">init @1",
+        "svc>Service @2",
+        "x>api.Client @3",
+        "run>log.info @5",
+        "run>step @6", "run>obj.method @6",
+        "run>go @7",
+        "run>report @9",
+        "run>deep @10",
+        "run>parse @11", "run>fn @11",
+        "handler>db.query @13",
+        "obj>notACall @14", "obj>called @14",
+    ]
+}
+
+test "lexer: nested declarations are not symbols and asi splits statements" {
+    let f = extract("a.js", .JavaScript, "function outer() {\n  function inner() { a() }\n  class X { m() { b() } }\n  const y = 1\n}\nconst k = f()\nfoo()\nlet z = 1\nexport const w = g()\n  .then(h)")
+    assert lx_syms(f) == ["fn outer @1", "const k @6", "var z @8", "const w @9 exp"]
+    assert lx_calls(f) == ["outer>a @2", "outer>b @3", "k>f @6", ">foo @7", "w>g @9"]
+}
+
+test "lexer: generic calls only in typescript" {
+    assert lx_calls(lx_ts("const r = useRef<HTMLDivElement | null>(null)")) == ["r>useRef @1"]
+    assert lx_calls(extract("a.js", .JavaScript, "x = a < b > (c)")) == []
+}
+
+test "lexer: literals and comments containing keywords and delimiters" {
+    let f = lx_ts(r#"const s1 = "import x from 'y'; { ( [";
+const s2 = 'export function nope() {}';
+const t = `import ${ "z" } } { ${ `require("q")` }`;
+// import fake from "fake"; function fake() {
+/* export class Fake { */
+const re = /[/"'{]+/g;
+const d = a / b / c;
+export function real() {}
+"#)
+    assert lx_imps(f).is_empty()
+    assert lx_syms(f) == ["const s1 @1", "const s2 @2", "const t @3", "const re @6", "const d @7", "fn real @8 exp"]
+    assert lx_exps(f) == ["real @8"]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: templates with nested templates and objects keep brace depth" {
+    let f = lx_ts(r#"const q = `a ${ { k: `b ${ fn({ x: `}` }) }` }.k } c`;
+function after() { call() }
+"#)
+    assert lx_syms(f) == ["const q @1", "fn after @2"]
+    assert lx_calls(f) == ["q>fn @1", "after>call @2"]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: jsx component with text, attributes and nested elements" {
+    let f = extract("c.jsx", .Jsx, r#"import React from "react";
+export function Card({ title }) {
+  return (
+    <div className="card" title='a "b"' onClick={() => track("x")}>
+      Don't {title} stop "quoted" text / slash
+      <img src="/p.png" />
+      <>{list.map(i => <Item key={i} value={fmt(i)} />)}</>
+    </div>
+  );
+}
+export const after = 1;
+"#)
+    assert lx_syms(f) == ["fn Card @2 exp", "const after @11 exp"]
+    assert lx_calls(f) == ["Card>track @4", "Card>list.map @7", "Card>fmt @7"]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: typescript generics in .ts are not jsx" {
+    let f = lx_ts(r#"function id<T>(x: T): Array<Map<string, T>> { return [new Map<string, T>()] }
+const a = <T,>(x: T) => x;
+export const b = 1;
+"#)
+    assert lx_syms(f) == ["fn id @1", "fn a @2", "const b @3 exp"]
+    assert lx_calls(f) == ["id>Map @1"]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: malformed input gives diagnostics and terminates" {
+    let s = lx_ts("const a = 'oops\nexport function ok() {}")
+    assert lx_diags(s) == ["unterminated string literal"]
+    assert lx_syms(s) == ["const a @1", "fn ok @2 exp"]
+    let t = lx_ts(r#"const b = `never ${ x"#)
+    assert lx_diags(t).contains("unterminated template literal")
+    let c = lx_ts("/* never closed\nfunction f() {}")
+    assert lx_diags(c) == ["unterminated block comment"]
+    assert c.symbols.is_empty()
+    let r = lx_ts("const r = /abc\nfunction g() {}")
+    assert lx_diags(r) == ["unterminated regular expression"]
+    assert lx_syms(r) == ["const r @1", "fn g @2"]
+    let u = lx_ts("function open() {\n  if (x) {\n")
+    assert lx_diags(u) == ["unbalanced braces: '{' is never closed", "unbalanced braces: '{' is never closed"]
+    assert lx_syms(u) == ["fn open @1"]
+    let v = lx_ts("}\nfunction h() { ) }")
+    assert lx_diags(v) == ["unbalanced braces: unexpected '}'", "unbalanced parentheses: unexpected ')'"]
+    assert lx_syms(v) == ["fn h @2"]
+    let w = lx_ts("import {a from")
+    assert lx_diags(w).contains("malformed import declaration")
+}
+
+test "lexer: random soups always extract with valid locations" (seed: u64) {
+    for round in 0..12u64 {
+        let src = lx_soup(seed * 1000 + round, 60 + round * 50)
+        for lang in [Lang.JavaScript, Lang.TypeScript, Lang.Jsx, Lang.Tsx] {
+            let f = extract("s.ts", lang, src)
+            for s in f.symbols { assert s.loc.line >= 1u32 && s.loc.line.to_u64() <= f.lines + 1 }
+            for c in f.calls { assert c.loc.line >= 1u32 && c.loc.col >= 1u32 }
+            for d in f.diagnostics { assert d.loc.line >= 1u32 && d.loc.col >= 1u32 }
+        }
+    }
+}
+
+test "lexer: extraction is deterministic" {
+    let src = r#"import a, {b} from "m"; export class C extends D { m() { x(); } } export * from "n"; const f = () => g();"#
+    let one = extract("d.ts", .TypeScript, src)
+    let two = extract("d.ts", .TypeScript, src)
+    assert one == two
+    assert std.json.encode(one) == std.json.encode(two)
+}
+
+test "lexer: realistic order controller" {
+    let src = r#"import type { Request, Response } from "express";
+import { processOrder } from "../services/orders/orderService";
+// Intentional architecture violation: a controller reaching into the database layer.
+import { OrderRepository } from "../database/repository";
+import { Money } from "@shared/money";
+
+const repo = new OrderRepository();
+
+export async function placeOrder(req: Request, res: Response) {
+  const total = Money.fromCents(req.body.totalCents);
+  const order = await processOrder(req.body.userId, req.body.items, total);
+  res.json(order);
+}
+
+export async function orderReport(req: Request, res: Response) {
+  const order = await repo.findById(req.params.id);
+  // Dynamic import: loaded on demand.
+  const { renderSalesReport } = await import("../reports/salesReport");
+  res.send(renderSalesReport([order]));
+}
+"#
+    let f = extract("src/controllers/orderController.ts", .TypeScript, src)
+    assert lx_imps(f) == [
+        "static express Request,Response->Request,Response type @1",
+        "static ../services/orders/orderService processOrder->processOrder @2",
+        "static ../database/repository OrderRepository->OrderRepository @4",
+        "static @shared/money Money->Money @5",
+        "dynamic ../reports/salesReport -> @18",
+    ]
+    assert lx_exps(f) == ["placeOrder @9", "orderReport @15"]
+    assert lx_syms(f) == ["const repo @7", "fn placeOrder @9 exp", "fn orderReport @15 exp"]
+    assert lx_calls(f) == [
+        "repo>OrderRepository @7",
+        "placeOrder>Money.fromCents @10",
+        "placeOrder>processOrder @11",
+        "placeOrder>res.json @12",
+        "orderReport>repo.findById @16",
+        "orderReport>res.send @19",
+        "orderReport>renderSalesReport @19",
+    ]
+    assert f.diagnostics.is_empty()
+    assert f.lines == 20
+}
+
+test "lexer: realistic tsx dashboard" {
+    let src = r#"import React, { useState } from "react";
+import { Money } from "@shared/money";
+import type { LineItem } from "../services/orders/orderService";
+
+interface Props {
+  items: LineItem[];
+  totalCents: number;
+}
+
+export function Dashboard({ items, totalCents }: Props) {
+  const [open, setOpen] = useState(false);
+  const total = Money.fromCents(totalCents);
+  return (
+    <section className="dashboard">
+      <h1>Orders {items.length > 0 ? `(${items.length})` : "<none>"}</h1>
+      <button onClick={() => setOpen(!open)}>Toggle</button>
+      {open && <p>Total: {total.format()}</p>}
+    </section>
+  );
+}
+
+export default Dashboard;
+"#
+    let f = extract("src/admin/Dashboard.tsx", .Tsx, src)
+    assert lx_imps(f) == [
+        "static react default,useState->React,useState @1",
+        "static @shared/money Money->Money @2",
+        "static ../services/orders/orderService LineItem->LineItem type @3",
+    ]
+    assert lx_exps(f) == ["Dashboard @10", "default<-Dashboard @22"]
+    assert lx_syms(f) == ["iface Props @5", "fn Dashboard @10 exp default"]
+    assert lx_calls(f) == [
+        "Dashboard>useState @11",
+        "Dashboard>Money.fromCents @12",
+        "Dashboard>setOpen @16",
+        "Dashboard>total.format @17",
+    ]
+    assert f.diagnostics.is_empty()
+    assert f.lines == 22
+}
+
+test "lexer: review tsx generic arrows keep later declarations" {
+    let f = extract("g.tsx", .Tsx, "export const id = <T,>(x: T) => x;\nconst g = <T extends object>(v: T): T => v\nexport function C() { return <div>{id(1)}</div> }\n")
+    assert lx_syms(f) == ["fn id @1 exp", "fn g @2", "fn C @3 exp"]
+    assert lx_calls(f) == ["C>id @3"]
+    assert f.diagnostics.is_empty()
+}
+
+test "lexer: review postfix division does not swallow the file" {
+    let f = lx_ts("let i = 0\nconst h = i++ / 2\nexport function after() {}\n")
+    assert f.diagnostics.is_empty()
+    assert lx_syms(f) == ["var i @1", "const h @2", "fn after @3 exp"]
+}
+
+test "lexer: review overloads produce one symbol and one export" {
+    let f = lx_ts("export function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: any) { g(a) }\nclass K { m(): void; m(x?: number) {} }\n")
+    assert lx_syms(f) == ["fn f @1 exp", "class K @4", "method K.m @4"]
+    assert lx_exps(f) == ["f @1"]
+    assert lx_calls(f) == ["f>g @3"]
+}
+
+test "lexer: review truncated declarations terminate" {
+    let cases = ["export", "export default", "import", "import {", "class", "abstract class", "const", "let [", "function", "async function", "@", "@x(", "export {", "export *", "import(", "new", "enum", "type X =", "interface", "declare", "namespace A.", "module.exports", "exports.", "class A { m(", "class A { @", "class A { static", "const { a: {", "export default async", "import x =", "function f<T", "class A extends", "class A implements"]
+    for c in cases {
+        for lang in [Lang.TypeScript, Lang.Tsx] {
+            let f = extract("t.ts", lang, c)
+            for s in f.symbols { assert s.loc.line == 1u32 }
+            assert f.lines == 1
+        }
+    }
+}
+
+test "lexer: review declare global and ambient declarations" {
+    let f = lx_ts("declare global { interface Window { x: number } }\ndeclare function ext(a: string): void;\ndeclare class Ext {}\nexport function after() { ext(\"a\") }\n")
+    assert lx_syms(f) == ["fn ext @2", "class Ext @3", "fn after @4 exp"]
+    assert lx_calls(f) == ["after>ext @4"]
+}

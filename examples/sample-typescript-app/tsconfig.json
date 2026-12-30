@@ -1,0 +1,14 @@
+{
+  // Path aliases resolved by BloodGraph's TypeScript resolver.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": ["src/shared/*"],
+      "@db": ["src/database/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

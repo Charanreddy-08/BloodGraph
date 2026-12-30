@@ -1,0 +1,442 @@
+/// Window layout and side panels. Panel widths are fixed (Explorer 250 pt, Inspector 320 pt):
+/// ui has no splitter widget.
+namespace bloodgraph.desktop
+
+pub const C_BG: u32 = 0x0D0F13
+pub const C_PANEL: u32 = 0x15181E
+pub const C_CARD: u32 = 0x1E222A
+pub const C_HOVER: u32 = 0x282D36
+pub const C_BORDER: u32 = 0x303640
+pub const C_TEXT: u32 = 0xE8EAF0
+pub const C_MUTED: u32 = 0x8A93A3
+pub const C_RED: u32 = 0xDC3545
+pub const C_RED_DEEP: u32 = 0x8B1E2B
+pub const C_SEL_FILL: u32 = 0x3A1820
+pub const C_EDGE: u32 = 0x4A5262
+pub const C_GROUP: u32 = 0x12151A
+pub const C_EXT: u32 = 0x5A7FB8
+pub const C_EXT_FILL: u32 = 0x172030
+pub const C_EXT_TEXT: u32 = 0xA9C1E8
+pub const C_ORANGE: u32 = 0xE8663A
+pub const C_UNRES_FILL: u32 = 0x2A1A14
+pub const C_UNRES_TEXT: u32 = 0xF3A07F
+
+pub const EXPLORER_W: f32 = 250.0
+pub const INSPECTOR_W: f32 = 320.0
+pub const TOP_H: f32 = 52.0
+pub const TABS_H: f32 = 40.0
+pub const FOOT_H: f32 = 26.0
+
+pub fn dk_rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// Style ids for one frame (a `StyleId` lives for one draw).
+@derive(Copy)
+pub struct Sty {
+    pub root: ui.StyleId
+    pub bar: ui.StyleId
+    pub panel: ui.StyleId
+    pub card: ui.StyleId
+    pub pad: ui.StyleId
+    pub foot: ui.StyleId
+    pub brand: ui.StyleId
+    pub h: ui.StyleId
+    pub h1: ui.StyleId
+    pub text: ui.StyleId
+    pub muted: ui.StyleId
+    pub small: ui.StyleId
+    pub warn: ui.StyleId
+    pub big: ui.StyleId
+    pub btn: ui.StyleId
+    pub btn_on: ui.StyleId
+    pub btn_red: ui.StyleId
+    pub row: ui.StyleId
+    pub row_on: ui.StyleId
+    pub field: ui.StyleId
+}
+
+pub fn dk_styles(mut v: ui.View<Msg>) -> Sty {
+    let btn_font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    let row_font = ui.Font.aligned(12.5, ui.FACE_REGULAR, .Left)
+    Sty {
+        root: v.style(ui.Style { bg: .Some(dk_rgb(C_BG)), color: .Some(dk_rgb(C_TEXT)) })
+        bar: v.style(ui.Style { bg: .Some(dk_rgb(C_PANEL)), border_w: 1.0, border: .Some(dk_rgb(C_BORDER)) })
+        panel: v.style(ui.Style { bg: .Some(dk_rgb(C_PANEL)), border_w: 1.0, border: .Some(dk_rgb(C_BORDER)), pad: ui.Insets.all(10.0), clip_children: true })
+        card: v.style(ui.Style { bg: .Some(dk_rgb(C_CARD)), border_w: 1.0, border: .Some(dk_rgb(C_BORDER)), radius: 8.0, pad: ui.Insets.all(12.0) })
+        pad: v.style(ui.Style { pad: ui.Insets.all(20.0) })
+        foot: v.style(ui.Style { bg: .Some(dk_rgb(C_PANEL)), pad: ui.Insets.xy(10.0, 4.0) })
+        brand: v.style(ui.Style { color: .Some(dk_rgb(C_RED)), font: ui.Font.sized(17.0, ui.FACE_BOLD) })
+        h: v.style(ui.Style { color: .Some(dk_rgb(C_MUTED)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+        h1: v.style(ui.Style { color: .Some(dk_rgb(C_TEXT)), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        text: v.style(ui.Style { color: .Some(dk_rgb(C_TEXT)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        muted: v.style(ui.Style { color: .Some(dk_rgb(C_MUTED)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+        small: v.style(ui.Style { color: .Some(dk_rgb(C_MUTED)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+        warn: v.style(ui.Style { color: .Some(dk_rgb(C_RED)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        big: v.style(ui.Style { color: .Some(dk_rgb(C_TEXT)), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+        btn: v.style(ui.Style {
+            bg: .Some(dk_rgb(C_CARD)), hover_bg: .Some(dk_rgb(C_HOVER)), pressed_bg: .Some(dk_rgb(C_RED_DEEP))
+            color: .Some(dk_rgb(C_TEXT)), border_w: 1.0, border: .Some(dk_rgb(C_BORDER)), radius: 6.0
+            pad: ui.Insets.xy(10.0, 5.0), font: btn_font
+        })
+        btn_on: v.style(ui.Style {
+            bg: .Some(dk_rgb(C_RED_DEEP)), hover_bg: .Some(dk_rgb(C_RED)), pressed_bg: .Some(dk_rgb(C_RED))
+            color: .Some(dk_rgb(C_TEXT)), border_w: 1.0, border: .Some(dk_rgb(C_RED)), radius: 6.0
+            pad: ui.Insets.xy(10.0, 5.0), font: btn_font
+        })
+        btn_red: v.style(ui.Style {
+            bg: .Some(dk_rgb(C_RED)), hover_bg: .Some(dk_rgb(0xE85563)), pressed_bg: .Some(dk_rgb(C_RED_DEEP))
+            color: .Some(dk_rgb(0xFFFFFF)), radius: 6.0, pad: ui.Insets.xy(14.0, 6.0), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        })
+        row: v.style(ui.Style {
+            hover_bg: .Some(dk_rgb(C_HOVER)), color: .Some(dk_rgb(C_TEXT)), radius: 4.0
+            pad: ui.Insets.xy(6.0, 2.0), font: row_font, text_align: .Some(.Left)
+        })
+        row_on: v.style(ui.Style {
+            bg: .Some(dk_rgb(C_SEL_FILL)), hover_bg: .Some(dk_rgb(C_SEL_FILL)), color: .Some(dk_rgb(C_TEXT)), radius: 4.0
+            border_w: 1.0, border: .Some(dk_rgb(C_RED)), pad: ui.Insets.xy(6.0, 2.0), font: row_font, text_align: .Some(.Left)
+        })
+        field: v.style(ui.Style {
+            bg: .Some(dk_rgb(C_BG)), color: .Some(dk_rgb(C_TEXT)), border_w: 1.0, border: .Some(dk_rgb(C_BORDER))
+            radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let st = dk_styles(mut v)
+    let vp = v.vp()
+    let cw = std.f32.max(vp.w - EXPLORER_W - INSPECTOR_W, 100.0)
+    let ch = std.f32.max(vp.h - TOP_H - TABS_H - FOOT_H, 100.0)
+    v.col("root", ui.Box { h: .Fill, style: st.root }) { mut v =>
+        dk_top_bar(s, st, mut v)
+        dk_tab_bar(s, st, mut v)
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            dk_explorer(s, st, mut v)
+            v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                match s.tab {
+                    .Graph => graph_view(s, st, cw, ch, mut v)
+                    .Dashboard => dashboard_view(s, st, mut v)
+                    .Search => search_view(s, st, mut v)
+                    .Settings => settings_view(s, st, mut v)
+                }
+            }
+            dk_inspector(s, st, mut v)
+        }
+    }
+}
+
+priv fn dk_top_bar(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.row("top", ui.Box { h: .Fixed { pt: TOP_H }, gap: 10.0, align: .Center, style: st.bar, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+        v.text("brand", "BloodGraph", st.brand)
+        v.field("repo", "Repository path", s.root, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: st.field }) { move t => Msg.RootEdit(t) }
+        v.button_box("index", "Index", .Hug, .Hug, st.btn_red, Msg.Index)
+        v.button_box("reindex", "Re-index", .Hug, .Hug, st.btn, Msg.Reindex)
+        if s.job.is_some() { v.button_box("cancel", "Cancel", .Hug, .Hug, st.btn_on, Msg.Cancel) }
+        v.text_box("status", s.status, .Fixed { pt: 380.0 }, .Hug, if s.job.is_some() { st.text } else { st.muted })
+    }
+}
+
+priv fn dk_btn(mut v: ui.View<Msg>, st: Sty, key: str, label: str, on: bool, move msg: Msg) {
+    v.button_box(key, label, .Hug, .Hug, if on { st.btn_on } else { st.btn }, move msg)
+}
+
+priv fn dk_tab_bar(s: State, st: Sty, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let cw = std.f32.max(vp.w - EXPLORER_W - INSPECTOR_W, 100.0)
+    let ch = std.f32.max(vp.h - TOP_H - TABS_H - FOOT_H, 100.0)
+    v.row("tabs", ui.Box { h: .Fixed { pt: TABS_H }, gap: 6.0, align: .Center, style: st.bar, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+        dk_btn(mut v, st, "t_graph", "Graph", s.tab == .Graph, Msg.SetTab(.Graph))
+        dk_btn(mut v, st, "t_dash", "Dashboard", s.tab == .Dashboard, Msg.SetTab(.Dashboard))
+        dk_btn(mut v, st, "t_search", "Search", s.tab == .Search, Msg.SetTab(.Search))
+        dk_btn(mut v, st, "t_settings", "Settings", s.tab == .Settings, Msg.SetTab(.Settings))
+        if s.tab == .Graph {
+            v.spacer("sp", .Fixed { pt: 18.0 }, .Fill)
+            dk_btn(mut v, st, "l_layered", "Layered", s.layout == .Layered, Msg.SetLayout(.Layered))
+            dk_btn(mut v, st, "l_force", "Force", s.layout == .Force, Msg.SetLayout(.Force))
+            dk_btn(mut v, st, "l_grouped", "Grouped", s.layout == .Grouped, Msg.SetLayout(.Grouped))
+            dk_btn(mut v, st, "fit", "Fit", false, Msg.Fit { w: cw, h: ch })
+            v.spacer("sp2", .Fixed { pt: 12.0 }, .Fill)
+            dk_btn(mut v, st, "focus", "Focus", s.focus, Msg.ToggleFocus)
+            dk_btn(mut v, st, "d_minus", "-", false, Msg.Depth(-1))
+            v.text("depth", "depth ${s.depth}", st.muted)
+            dk_btn(mut v, st, "d_plus", "+", false, Msg.Depth(1))
+            dk_btn(mut v, st, "dir_deps", "Deps", s.dir == .Deps, Msg.SetDir(.Deps))
+            dk_btn(mut v, st, "dir_dependents", "Dependents", s.dir == .Dependents, Msg.SetDir(.Dependents))
+            dk_btn(mut v, st, "dir_both", "Both", s.dir == .Both, Msg.SetDir(.Both))
+            v.spacer("sp3", .Fixed { pt: 12.0 }, .Fill)
+            dk_btn(mut v, st, "hide_ext", "Hide externals", s.hide_ext, Msg.ToggleExt)
+            dk_btn(mut v, st, "hide_unres", "Hide unresolved", s.hide_unres, Msg.ToggleUnres)
+        }
+    }
+}
+
+priv fn dk_explorer(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.col("explorer", ui.Box { w: .Fixed { pt: EXPLORER_W }, h: .Fill, gap: 6.0, style: st.panel }) { mut v =>
+        v.text("ex_h", "EXPLORER", st.h)
+        if !s.has_graph {
+            v.text("ex_empty", "not indexed yet", st.muted)
+        } else {
+            let rows = explorer_rows(s)
+            v.text("ex_n", "${s.files.len()} indexed files", st.small)
+            v.scroll("tree", ui.Box.fill()) { mut v =>
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 22.0 } }) { mut v =>
+                        v.spacer("in", .Fixed { pt: r.depth.to_f32() * 12.0 }, .Fill)
+                        if r.dir {
+                            let mark = if r.open { "-" } else { "+" }
+                            v.button_box("b", "$mark ${r.label}/", .Fill, .Fill, st.row, Msg.ToggleDir(r.key.clone()))
+                        } else {
+                            let id = s.graph.file(r.key) ?? 0
+                            v.button_box("b", r.label, .Fill, .Fill, if s.selected == id.to_i64() { st.row_on } else { st.row }, Msg.Select { id: id, gen: s.gen })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Neighbour lists of a node: (dependencies, dependents), files/externals/unresolved only
+/// (dependency edges also reach exported symbol nodes, which are listed separately).
+pub fn neighbours(g: bloodgraph.Graph, id: u64) -> (Vec<u64>, Vec<u64>) {
+    let deps: Vec<u64> = []
+    for t in g.targets(id, bloodgraph.DEP_EDGES) {
+        match g.nodes[t].kind {
+            .File | .External | .Unresolved => deps.push(t)
+            _ => {}
+        }
+    }
+    let users: Vec<u64> = []
+    for t in g.sources(id, bloodgraph.DEP_EDGES) {
+        if g.nodes[t].kind == .File { users.push(t) }
+    }
+    (deps, users)
+}
+
+priv fn dk_is_symbol(k: bloodgraph.NodeKind) -> bool {
+    match k {
+        .Function | .Class | .Interface | .TypeAlias | .Method | .Constant | .Enum | .Module => true
+        _ => false
+    }
+}
+
+priv fn dk_node_list(s: State, st: Sty, mut v: ui.View<Msg>, key: str, title: str, ids: Vec<u64>) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text("h", "$title (${ids.len()})", st.h)
+        if ids.is_empty() { v.text("none", "none", st.small) }
+        for i in 0..ids.len() {
+            let id = ids[i]
+            v.button_box("n$i", node_path(s.graph, id), .Fill, .Hug, if s.selected == id.to_i64() { st.row_on } else { st.row }, Msg.Select { id: id, gen: s.gen })
+        }
+    }
+}
+
+/// Violations whose source, target or cycle path includes `id`.
+pub fn violations_for(s: State, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.violations.len() {
+        let x = s.violations[i]
+        if x.from == id || x.to == id || x.path.contains(id) { out.push(i) }
+    }
+    out
+}
+
+pub fn violation_text(s: State, i: u64) -> str {
+    let x = s.violations[i]
+    let what = if x.from == x.to { node_path(s.graph, x.from) } else { "${node_path(s.graph, x.from)} -> ${node_path(s.graph, x.to)}" }
+    let detail = if x.detail.is_empty() { "" } else { " (${x.detail})" }
+    "[${x.severity.label()}] ${x.rule}: $what$detail"
+}
+
+priv fn dk_inspector(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.col("inspector", ui.Box { w: .Fixed { pt: INSPECTOR_W }, h: .Fill, gap: 6.0, style: st.panel }) { mut v =>
+        v.text("in_h", "INSPECTOR", st.h)
+        if !s.has_graph {
+            v.text("in_empty", "not indexed yet", st.muted)
+        } else if s.selected < 0 {
+            v.text("in_none", "Select a file in the explorer, the graph or search.", st.muted)
+        } else {
+            v.scroll("in_body", ui.Box.fill()) { mut v =>
+                v.col("body", ui.Box { gap: 10.0 }) { mut v => dk_inspector_body(s, st, mut v) }
+            }
+        }
+    }
+}
+
+priv fn dk_inspector_body(s: State, st: Sty, mut v: ui.View<Msg>) {
+    let g = s.graph
+    let id = s.selected.to_u64()
+    let n = g.nodes[id]
+    v.text("path", node_path(g, id), st.h1)
+    let lang = if n.lang.is_empty() { "" } else { "  |  ${n.lang}" }
+    v.text("kind", "${n.kind.label()}$lang", st.muted)
+    let (deps, users) = neighbours(g, id)
+    v.text("fan", "fan-in ${users.len()}  |  fan-out ${deps.len()}", st.text)
+    if s.cyc_comp[id] != 0 {
+        let k = s.cyc_comp[id]
+        let members: u64 = 0
+        for c in s.cyc_comp { if c == k { members += 1 } }
+        v.text("cyc", "in a dependency cycle ($members files)", st.warn)
+    } else if n.kind == .File {
+        v.text("cyc", "not in a dependency cycle", st.small)
+    }
+    if n.kind == .File {
+        let syms: Vec<u64> = []
+        for m in g.nodes {
+            if m.path == n.path && dk_is_symbol(m.kind) { syms.push(m.id) }
+        }
+        v.col("syms", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("h", "Symbols (${syms.len()})", st.h)
+            if syms.is_empty() { v.text("none", "none", st.small) }
+            let shown = std.num.min(syms.len(), 80)
+            for i in 0..shown {
+                let m = g.nodes[syms[i]]
+                let line = if m.loc.line > 0u32 { "  :${m.loc.line}" } else { "" }
+                v.text("s$i", "${m.kind.label()}  ${m.name}$line", st.text)
+            }
+            if syms.len() > shown { v.text("more", "and ${syms.len() - shown} more", st.small) }
+        }
+    }
+    dk_node_list(s, st, mut v, "deps", "Dependencies", deps)
+    dk_node_list(s, st, mut v, "users", "Dependents", users)
+    let vs = violations_for(s, id)
+    v.col("viol", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("h", "Rule violations (${vs.len()})", st.h)
+        if vs.is_empty() { v.text("none", s.rules_note, st.small) }
+        for i in 0..vs.len() { v.text("v$i", violation_text(s, vs[i]), st.warn) }
+    }
+}
+
+priv fn dk_metric(mut v: ui.View<Msg>, st: Sty, key: str, value: str, label: str) {
+    v.col(key, ui.Box { w: .Fill, gap: 2.0, style: st.card }) { mut v =>
+        v.text("v", value, st.big)
+        v.text("l", label, st.muted)
+    }
+}
+
+priv fn dk_ranked(s: State, st: Sty, mut v: ui.View<Msg>, key: str, title: str, items: Vec<bloodgraph.Ranked>) {
+    v.col(key, ui.Box { w: .Fill, gap: 3.0, style: st.card }) { mut v =>
+        v.text("h", title, st.h)
+        if items.is_empty() { v.text("none", "none", st.small) }
+        for i in 0..items.len() {
+            let r = items[i]
+            v.button_box("r$i", "${r.value}   ${node_path(s.graph, r.node)}", .Fill, .Hug, st.row, Msg.Select { id: r.node, gen: s.gen })
+        }
+    }
+}
+
+pub fn dashboard_view(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.scroll("dash", ui.Box.fill()) { mut v =>
+        v.col("dash_body", ui.Box { gap: 12.0, style: st.pad }) { mut v =>
+            v.text("title", "Dashboard", st.h1)
+            let .Some(m) = s.metrics else {
+                v.text("empty", "not indexed yet", st.muted)
+                return
+            }
+            v.text("root", s.loaded_root, st.muted)
+            v.row("m1", ui.Box { gap: 12.0 }) { mut v =>
+                dk_metric(mut v, st, "files", "${m.source_files}", "source files (${m.total_files} files scanned)")
+                dk_metric(mut v, st, "symbols", "${m.symbols}", "symbols")
+                dk_metric(mut v, st, "edges", "${m.edges}", "edges (${m.dep_edges} dependency)")
+                dk_metric(mut v, st, "ext", "${m.externals}", "external packages")
+            }
+            v.row("m2", ui.Box { gap: 12.0 }) { mut v =>
+                dk_metric(mut v, st, "unres", "${m.unresolved_imports}", "unresolved imports (${m.ambiguous_imports} ambiguous)")
+                dk_metric(mut v, st, "cycles", "${m.cycle_groups}", "dependency cycles (${m.files_in_cycles} files)")
+                dk_metric(mut v, st, "depth", "${m.max_depth}", "max dependency depth")
+                dk_metric(mut v, st, "viol", "${s.violations.len()}", "rule violations")
+            }
+            v.row("rank", ui.Box { gap: 12.0 }) { mut v =>
+                dk_ranked(s, st, mut v, "fanin", "TOP FAN-IN (files importing it)", m.most_depended)
+                dk_ranked(s, st, mut v, "fanout", "TOP FAN-OUT (files it imports)", s.top_out)
+            }
+            v.col("git", ui.Box { gap: 4.0, style: st.card }) { mut v =>
+                v.row("gh", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("h", "GIT WORKING TREE: POTENTIAL STATIC DEPENDENCY IMPACT", st.h)
+                    v.space()
+                    dk_btn(mut v, st, "refresh", "Refresh", false, Msg.RefreshGit)
+                }
+                v.text("note", s.git_note, st.muted)
+                if s.impact is .Some(imp) {
+                    let affected = imp.direct.len() + imp.transitive.len()
+                    v.text("counts", "${s.changed.len()} changed paths (${imp.changed.len()} indexed source files)  |  $affected potentially affected files (${imp.direct.len()} direct, ${imp.transitive.len()} transitive)", st.text)
+                    v.text("disc", "Static import analysis only, not guaranteed runtime breakage.", st.small)
+                    let lim = std.num.min(imp.changed.len(), 15)
+                    for i in 0..lim { v.button_box("c$i", "changed   ${node_path(s.graph, imp.changed[i])}", .Fill, .Hug, st.row, Msg.Select { id: imp.changed[i], gen: s.gen }) }
+                    let lim2 = std.num.min(imp.paths.len(), 25)
+                    for i in 0..lim2 {
+                        let p = imp.paths[i]
+                        v.button_box("a$i", "affected  ${node_path(s.graph, p.target)}  (${p.path.len() - 1} hops)", .Fill, .Hug, st.row, Msg.Select { id: p.target, gen: s.gen })
+                    }
+                    if imp.paths.len() > lim2 { v.text("more", "and ${imp.paths.len() - lim2} more affected files", st.small) }
+                }
+            }
+            v.col("rules", ui.Box { gap: 4.0, style: st.card }) { mut v =>
+                v.text("h", "ARCHITECTURE RULES", st.h)
+                v.text("note", s.rules_note, st.muted)
+                let lim = std.num.min(s.violations.len(), 60)
+                for i in 0..lim { v.text("v$i", violation_text(s, i), if s.violations[i].severity == .Error { st.warn } else { st.text }) }
+                if s.violations.len() > lim { v.text("more", "and ${s.violations.len() - lim} more", st.small) }
+            }
+        }
+    }
+}
+
+pub fn search_view(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.col("search", ui.Box { h: .Fill, gap: 10.0, style: st.pad }) { mut v =>
+        v.text("title", "Search", st.h1)
+        if !s.has_graph {
+            v.text("empty", "not indexed yet", st.muted)
+        } else {
+            v.field("q", "Search files, symbols and packages", s.query, ui.FieldSpec { w: .Fill, style: st.field }) { move t => Msg.Query(t) }
+            let note = if s.query.trim().is_empty() { "type to search" } else { "${s.hits.len()} results" }
+            v.text("n", note, st.small)
+            v.scroll("hits", ui.Box.fill()) { mut v =>
+                for i in 0..s.hits.len() {
+                    let h = s.hits[i]
+                    let detail = if h.detail.is_empty() { "" } else { "   ${h.detail}" }
+                    v.button_box("h$i", "${h.kind.label()}   ${h.label}$detail", .Fill, .Hug, st.row, Msg.Select { id: h.node, gen: s.gen })
+                }
+            }
+        }
+    }
+}
+
+pub fn settings_view(s: State, st: Sty, mut v: ui.View<Msg>) {
+    v.col("settings", ui.Box { h: .Fill, gap: 14.0, style: st.pad }) { mut v =>
+        v.text("title", "Settings", st.h1)
+        v.row("layout", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("l", "Layout", .Fixed { pt: 150.0 }, .Hug, st.text)
+            dk_btn(mut v, st, "l1", "Layered", s.layout == .Layered, Msg.SetLayout(.Layered))
+            dk_btn(mut v, st, "l2", "Force", s.layout == .Force, Msg.SetLayout(.Force))
+            dk_btn(mut v, st, "l3", "Grouped by directory", s.layout == .Grouped, Msg.SetLayout(.Grouped))
+        }
+        v.row("depth", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("l", "Focus depth", .Fixed { pt: 150.0 }, .Hug, st.text)
+            dk_btn(mut v, st, "m", "-", false, Msg.Depth(-1))
+            v.text("d", "${s.depth}", st.text)
+            dk_btn(mut v, st, "p", "+", false, Msg.Depth(1))
+            dk_btn(mut v, st, "f", if s.focus { "Focus on" } else { "Focus off" }, s.focus, Msg.ToggleFocus)
+        }
+        v.row("dir", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("l", "Focus direction", .Fixed { pt: 150.0 }, .Hug, st.text)
+            dk_btn(mut v, st, "a", "Dependencies", s.dir == .Deps, Msg.SetDir(.Deps))
+            dk_btn(mut v, st, "b", "Dependents", s.dir == .Dependents, Msg.SetDir(.Dependents))
+            dk_btn(mut v, st, "c", "Both", s.dir == .Both, Msg.SetDir(.Both))
+        }
+        v.row("filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("l", "Filters", .Fixed { pt: 150.0 }, .Hug, st.text)
+            dk_btn(mut v, st, "e", if s.hide_ext { "Externals hidden" } else { "Externals shown" }, s.hide_ext, Msg.ToggleExt)
+            dk_btn(mut v, st, "u", if s.hide_unres { "Unresolved hidden" } else { "Unresolved shown" }, s.hide_unres, Msg.ToggleUnres)
+        }
+        v.col("store", ui.Box { gap: 4.0, style: st.card }) { mut v =>
+            v.text("h", "INDEX STORAGE", st.h)
+            v.text("p", if s.index_path.is_empty() { "not indexed yet" } else { s.index_path }, st.text)
+            v.text("d", "The index database lives outside the analyzed repository; the repository itself is never modified. Override the location with BLOODGRAPH_HOME.", st.small)
+        }
+        v.col("ui", ui.Box { gap: 4.0, style: st.card }) { mut v =>
+            v.text("h", "LAYOUT NOTES", st.h)
+            v.text("d", "Panel widths are fixed (Explorer ${EXPLORER_W.to_u64()} pt, Inspector ${INSPECTOR_W.to_u64()} pt). At most $MAX_EDGES on-screen edges are drawn; the graph footer says when the cap applies.", st.small)
+        }
+    }
+}

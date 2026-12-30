@@ -1,0 +1,580 @@
+/// Hand-written JS/TS/JSX/TSX tokenizer (tree-sitter ships no usable grammars on this toolchain).
+/// One forward pass over the bytes, linear in the input: a mode stack handles template literal
+/// substitutions (`${ ... }`, arbitrarily nested) and JSX (tags, attributes, `{expression}`
+/// containers, text children). Regex literals are told apart from division by the previous
+/// significant token. Never fails and never loops: every step consumes input or pops a mode, and
+/// problems (unterminated literals or comments, stray characters) become diagnostics.
+///
+/// Limitations: non-ASCII whitespace (NBSP, U+2028) and `\u` escapes are treated as identifier
+/// characters; the regex/division choice after `)` and `}` always picks division (so
+/// `if (x) /re/.test(y)` mis-lexes); in TSX a generic arrow is recognised only in the forms
+/// TypeScript accepts there (`<T,>` and `<T extends X>`), so `<T>(x) => x` is read as JSX; string
+/// and template token text is the raw source between the delimiters (escapes are not decoded).
+namespace bloodgraph
+
+/// Kind of a lexed token.
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    /// Identifier or keyword; `#name` private names included. In JSX tags, names may also contain
+    /// `-`, `:` and `.` (`data-id`, `xlink:href`, `Foo.Bar`).
+    Ident
+    /// Numeric literal as written (`0x1F`, `1_000`, `.5e-3`, `10n`).
+    Number
+    /// `'...'` or `"..."` (also JSX attribute strings); text is the raw content without quotes.
+    String
+    /// A template literal without substitutions; text is the raw content without backticks.
+    Template
+    /// The part of a template literal from the backtick up to the first `${` (text excludes both).
+    TemplateHead
+    /// The part between `}` and the next `${` (text excludes both).
+    TemplateMiddle
+    /// The part from the last `}` to the closing backtick (text excludes both).
+    TemplateTail
+    /// A regular expression literal; text is the whole literal including slashes and flags.
+    Regex
+    /// Punctuator (longest match: `>>>=`, `?.`, `??=`, `=>`, `...`, `**`); `>>` in TS generics
+    /// stays one token.
+    Punct
+    /// Raw text between JSX tags (untrimmed). Whitespace-only text is not emitted.
+    JsxText
+    /// End of input; always the last token.
+    Eof
+}
+
+/// One token. `loc` is the 1-based line and byte column of its first byte (for string and
+/// template tokens, the opening delimiter).
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub loc: Loc
+    /// A line break (in whitespace or a comment) separates this token from the previous one;
+    /// the extractor uses it for automatic semicolon insertion.
+    pub nl_before: bool = false
+}
+
+/// Output of `tokenize`.
+@derive(Eq, Show, Default)
+pub struct LexResult {
+    /// Tokens in source order, ending with one `Eof`.
+    pub tokens: Vec<Token> = []
+    pub diagnostics: Vec<Diagnostic> = []
+    /// Number of lines (a final line without a newline counts; empty input has 0).
+    pub lines: u64 = 0
+}
+
+priv const LX_CODE: u8 = 0u8
+priv const LX_TPL: u8 = 1u8
+priv const LX_JSXEXPR: u8 = 2u8
+priv const LX_TAG: u8 = 3u8
+priv const LX_CHILDREN: u8 = 4u8
+
+/// One entry of the mode stack. `depth` counts open `{` in code modes so the `}` that ends a
+/// template substitution or JSX container is recognised.
+@derive(Copy, Eq)
+priv struct LxFrame {
+    mode: u8
+    depth: u64 = 0
+    closing: bool = false
+    selfclose: bool = false
+}
+
+priv struct LxState {
+    src: str
+    jsx: bool
+    pos: u64 = 0
+    line: u64 = 1
+    line_start: u64 = 0
+    scanned: u64 = 0
+    nl: bool = false
+    regex_ok: bool = true
+    frames: Vec<LxFrame> = []
+    out: LexResult = LexResult {}
+}
+
+/// Tokenizes `src`. JSX is recognised only for `.Jsx` and `.Tsx`. Handles a UTF-8 BOM, CRLF
+/// and lone CR line ends, and a `#!` shebang line. Never fails; see the namespace docs for
+/// limitations.
+pub fn tokenize(src: str, lang: Lang) -> LexResult {
+    let st = LxState { src: src.clone(), jsx: lang == .Jsx || lang == .Tsx }
+    st.frames.push(LxFrame { mode: LX_CODE })
+    let n = st.src.len()
+    if n >= 3 && st.src.byte(0) == 0xEFu8 && st.src.byte(1) == 0xBBu8 && st.src.byte(2) == 0xBFu8 {
+        st.pos = 3
+        st.scanned = 3
+        st.line_start = 3
+    }
+    if st.pos + 1 < n && st.src.byte(st.pos) == '#' && st.src.byte(st.pos + 1) == '!' {
+        st.pos = lx_line_end(st, st.pos)
+    }
+    while st.pos < n {
+        let top = st.frames[st.frames.len() - 1]
+        if top.mode == LX_TAG {
+            lx_tag_step(mut st)
+        } else if top.mode == LX_CHILDREN {
+            lx_children_step(mut st)
+        } else {
+            lx_code_step(mut st)
+        }
+    }
+    let open_tpl = false
+    let open_jsx = false
+    for f in st.frames {
+        if f.mode == LX_TPL { open_tpl = true }
+        if f.mode == LX_JSXEXPR || f.mode == LX_TAG || f.mode == LX_CHILDREN { open_jsx = true }
+    }
+    if open_tpl { lx_diag(mut st, n, "unterminated template literal") }
+    if open_jsx { lx_diag(mut st, n, "unterminated JSX element") }
+    lx_emit(mut st, .Eof, n, n, n)
+    st.out.lines = lx_count_lines(st.src)
+    std.mem.take(mut st.out)
+}
+
+priv fn lx_count_lines(s: str) -> u64 {
+    let n = s.len()
+    let count: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        if c == '\n' || (c == '\r' && (i + 1 >= n || s.byte(i + 1) != '\n')) { count += 1 }
+    }
+    if n > 0 {
+        let c = s.byte(n - 1)
+        if c != '\n' && c != '\r' { count += 1 }
+    }
+    count
+}
+
+/// Line and byte column of offset `at`; offsets must be requested in non-decreasing order, so
+/// counting line breaks is linear over the whole file.
+priv fn lx_loc(mut st: LxState, at: u64) -> Loc {
+    let n = st.src.len()
+    let i = st.scanned
+    while i < at {
+        let c = st.src.byte(i)
+        if c == '\n' || (c == '\r' && (i + 1 >= n || st.src.byte(i + 1) != '\n')) {
+            st.line += 1
+            st.line_start = i + 1
+        }
+        i += 1
+    }
+    if at > st.scanned { st.scanned = at }
+    Loc { line: st.line.to_u32(), col: (at - st.line_start + 1).to_u32() }
+}
+
+priv fn lx_diag(mut st: LxState, at: u64, msg: str) {
+    let loc = lx_loc(mut st, at)
+    st.out.diagnostics.push(Diagnostic { loc, msg: msg.clone() })
+}
+
+/// Emits a token located at `at` whose text is `src[from..to]`, and updates the regex flag.
+priv fn lx_emit(mut st: LxState, kind: TokKind, at: u64, from: u64, to: u64) {
+    let loc = lx_loc(mut st, at)
+    let v: view str = st.src[from..to]
+    let text = v.to_owned()
+    // A keyword used as a property name (`o.return / 2`) is a value, not an operator.
+    let n = st.out.tokens.len()
+    let after_dot = n > 0 && st.out.tokens[n - 1].kind == .Punct && (st.out.tokens[n - 1].text == "." || st.out.tokens[n - 1].text == "?.")
+    st.regex_ok = !(kind == .Ident && after_dot) && lx_regex_after(kind, text)
+    st.out.tokens.push(Token { kind, text, loc, nl_before: st.nl })
+    st.nl = false
+}
+
+/// Whether a `/` after a token of this kind and text starts a regex (true) or is division.
+priv fn lx_regex_after(kind: TokKind, text: str) -> bool {
+    match kind {
+        // `++`/`--` before a `/` can only be postfix (`i++ / 2`).
+        .Punct => !(text == ")" || text == "]" || text == "}" || text == "++" || text == "--")
+        .Ident => lx_is_operator_kw(text)
+        .TemplateHead | .TemplateMiddle | .JsxText => true
+        _ => false
+    }
+}
+
+/// Keywords after which an expression (so a regex or JSX) may start.
+priv fn lx_is_operator_kw(t: str) -> bool {
+    match t {
+        "return" | "typeof" | "case" | "do" | "else" | "in" | "of" | "new" | "delete" | "void" | "throw" | "yield" | "await" | "instanceof" => true
+        _ => false
+    }
+}
+
+priv fn lx_byte_at(st: LxState, i: u64) -> u8 {
+    if i < st.src.len() { st.src.byte(i) } else { 0u8 }
+}
+
+priv fn lx_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80u8
+}
+
+priv fn lx_is_ident_char(c: u8) -> bool { lx_is_ident_start(c) || (c >= '0' && c <= '9') }
+
+priv fn lx_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn lx_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 }
+
+/// Offset of the first line break at or after `from` (or the end of input).
+priv fn lx_line_end(st: LxState, from: u64) -> u64 {
+    let n = st.src.len()
+    let i = from
+    while i < n && st.src.byte(i) != '\n' && st.src.byte(i) != '\r' { i += 1 }
+    i
+}
+
+priv fn lx_skip_ident(st: LxState, from: u64) -> u64 {
+    let n = st.src.len()
+    let i = from
+    while i < n && lx_is_ident_char(st.src.byte(i)) { i += 1 }
+    i
+}
+
+/// Skips whitespace or a comment at `pos`; returns whether anything was consumed.
+priv fn lx_skip_trivia(mut st: LxState) -> bool {
+    let n = st.src.len()
+    let c = st.src.byte(st.pos)
+    if lx_is_space(c) {
+        if c == '\n' || c == '\r' { st.nl = true }
+        st.pos += 1
+        return true
+    }
+    if c != '/' || st.pos + 1 >= n { return false }
+    let d = st.src.byte(st.pos + 1)
+    if d == '/' {
+        st.pos = lx_line_end(st, st.pos)
+        return true
+    }
+    if d != '*' { return false }
+    let start = st.pos
+    let i = st.pos + 2
+    while i + 1 < n && !(st.src.byte(i) == '*' && st.src.byte(i + 1) == '/') {
+        let b = st.src.byte(i)
+        if b == '\n' || b == '\r' { st.nl = true }
+        i += 1
+    }
+    if i + 1 >= n {
+        lx_diag(mut st, start, "unterminated block comment")
+        st.pos = n
+    } else {
+        st.pos = i + 2
+    }
+    true
+}
+
+priv fn lx_top(st: LxState) -> LxFrame { st.frames[st.frames.len() - 1] }
+
+priv fn lx_set_top(mut st: LxState, f: LxFrame) {
+    let last = st.frames.len() - 1
+    st.frames[last] = f
+}
+
+priv fn lx_pop(mut st: LxState) {
+    if st.frames.len() > 1 { st.frames.truncate(st.frames.len() - 1) }
+}
+
+/// One step in a code mode (top level, template substitution or JSX container).
+priv fn lx_code_step(mut st: LxState) {
+    if lx_skip_trivia(mut st) { return }
+    let start = st.pos
+    let c = st.src.byte(start)
+    let d = lx_byte_at(st, start + 1)
+    if lx_is_ident_start(c) || (c == '#' && lx_is_ident_start(d)) {
+        st.pos = lx_skip_ident(st, start + 1)
+        lx_emit(mut st, .Ident, start, start, st.pos)
+        return
+    }
+    if lx_is_digit(c) || (c == '.' && lx_is_digit(d)) {
+        st.pos = lx_number_end(st, start)
+        lx_emit(mut st, .Number, start, start, st.pos)
+        return
+    }
+    if c == '\'' || c == '"' {
+        lx_string(mut st, c, false)
+        return
+    }
+    if c == '`' {
+        st.pos += 1
+        lx_template(mut st, start, false)
+        return
+    }
+    if c == '/' && st.regex_ok {
+        lx_regex(mut st)
+        return
+    }
+    if c == '<' && st.jsx && st.regex_ok && (lx_is_ident_start(d) || d == '>' || d == '/') && !lx_generic_arrow(st, start + 1) {
+        st.pos += 1
+        lx_emit(mut st, .Punct, start, start, st.pos)
+        st.frames.push(LxFrame { mode: LX_TAG, closing: d == '/' })
+        return
+    }
+    let top = lx_top(st)
+    if c == '{' {
+        lx_set_top(mut st, LxFrame { depth: top.depth + 1, ..top })
+    } else if c == '}' {
+        if top.depth == 0 && top.mode == LX_TPL {
+            lx_pop(mut st)
+            st.pos += 1
+            lx_template(mut st, start, true)
+            return
+        }
+        if top.depth == 0 && top.mode == LX_JSXEXPR {
+            st.pos += 1
+            lx_emit(mut st, .Punct, start, start, st.pos)
+            lx_pop(mut st)
+            return
+        }
+        if top.depth > 0 { lx_set_top(mut st, LxFrame { depth: top.depth - 1, ..top }) }
+    }
+    let len = lx_punct_len(st, start)
+    if len == 0 {
+        lx_diag(mut st, start, "unexpected character")
+        st.pos += 1
+        // A stray byte is kept as a one-byte punctuator so locations stay exact.
+        lx_emit(mut st, .Punct, start, start, st.pos)
+        return
+    }
+    st.pos = start + len
+    lx_emit(mut st, .Punct, start, start, st.pos)
+}
+
+/// Whether `<` followed by the text at `from` opens TS type parameters rather than JSX, using
+/// TypeScript's TSX rule: `<T,` or `<T extends X` (`extends` not followed by `=`, `>` or `/`).
+priv fn lx_generic_arrow(st: LxState, from: u64) -> bool {
+    if !lx_is_ident_start(lx_byte_at(st, from)) { return false }
+    let i = lx_skip_ident(st, from)
+    while lx_is_space(lx_byte_at(st, i)) { i += 1 }
+    if lx_byte_at(st, i) == ',' { return true }
+    if !lx_at(st, i, "extends") || !lx_is_space(lx_byte_at(st, i + 7)) { return false }
+    i += 7
+    while lx_is_space(lx_byte_at(st, i)) { i += 1 }
+    let c = lx_byte_at(st, i)
+    c != 0u8 && c != '=' && c != '>' && c != '/'
+}
+
+/// End of a numeric literal starting at `from` (a digit, or `.` before a digit).
+priv fn lx_number_end(st: LxState, from: u64) -> u64 {
+    let n = st.src.len()
+    let i = from
+    let c = st.src.byte(i)
+    let d = lx_byte_at(st, i + 1)
+    if c == '0' && (d == 'x' || d == 'X' || d == 'o' || d == 'O' || d == 'b' || d == 'B') {
+        return lx_skip_ident(st, i + 2)
+    }
+    while i < n && (lx_is_digit(st.src.byte(i)) || st.src.byte(i) == '_') { i += 1 }
+    if i < n && st.src.byte(i) == '.' {
+        i += 1
+        while i < n && (lx_is_digit(st.src.byte(i)) || st.src.byte(i) == '_') { i += 1 }
+    }
+    if i < n && (st.src.byte(i) == 'e' || st.src.byte(i) == 'E') {
+        let s = lx_byte_at(st, i + 1)
+        if lx_is_digit(s) {
+            i += 1
+        } else if (s == '+' || s == '-') && lx_is_digit(lx_byte_at(st, i + 2)) {
+            i += 2
+        }
+        while i < n && (lx_is_digit(st.src.byte(i)) || st.src.byte(i) == '_') { i += 1 }
+    }
+    // BigInt suffix `n` (and any malformed trailing identifier characters).
+    lx_skip_ident(st, i)
+}
+
+/// A quoted string at `pos`. JSX attribute strings (`jsx`) have no escapes and may span lines.
+priv fn lx_string(mut st: LxState, q: u8, jsx: bool) {
+    let n = st.src.len()
+    let start = st.pos
+    let from = start + 1
+    let i = from
+    while i < n {
+        let b = st.src.byte(i)
+        if b == q {
+            lx_emit(mut st, .String, start, from, i)
+            st.pos = i + 1
+            return
+        }
+        if !jsx && b == '\\' {
+            // Escape; a backslash before CRLF is one line continuation.
+            if lx_byte_at(st, i + 1) == '\r' && lx_byte_at(st, i + 2) == '\n' { i += 3 } else { i += 2 }
+            if i > n { i = n }
+            continue
+        }
+        if !jsx && (b == '\n' || b == '\r') { break }
+        i += 1
+    }
+    lx_diag(mut st, start, "unterminated string literal")
+    lx_emit(mut st, .String, start, from, i)
+    st.pos = i
+}
+
+/// Template literal text starting at `pos` (just after the backtick, or after the `}` closing a
+/// substitution when `resumed`). Stops after the closing backtick or at `${`, pushing a frame.
+priv fn lx_template(mut st: LxState, start: u64, resumed: bool) {
+    let n = st.src.len()
+    let from = st.pos
+    let i = from
+    while i < n {
+        let b = st.src.byte(i)
+        if b == '`' {
+            lx_emit(mut st, if resumed { .TemplateTail } else { .Template }, start, from, i)
+            st.pos = i + 1
+            return
+        }
+        if b == '\\' {
+            i = std.num.min(i + 2, n)
+            continue
+        }
+        if b == '$' && lx_byte_at(st, i + 1) == '{' {
+            lx_emit(mut st, if resumed { .TemplateMiddle } else { .TemplateHead }, start, from, i)
+            st.pos = i + 2
+            st.frames.push(LxFrame { mode: LX_TPL })
+            return
+        }
+        i += 1
+    }
+    lx_diag(mut st, start, "unterminated template literal")
+    lx_emit(mut st, if resumed { .TemplateTail } else { .Template }, start, from, n)
+    st.pos = n
+}
+
+/// A regex literal at `pos` (known to be in expression position): body with escapes and
+/// `[...]` classes (where `/` does not end the literal), then flags.
+priv fn lx_regex(mut st: LxState) {
+    let n = st.src.len()
+    let start = st.pos
+    let i = start + 1
+    let in_class = false
+    while i < n {
+        let b = st.src.byte(i)
+        if b == '\n' || b == '\r' { break }
+        if b == '\\' {
+            i += 1
+            if i < n && st.src.byte(i) != '\n' && st.src.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '[' {
+            in_class = true
+        } else if b == ']' {
+            in_class = false
+        } else if b == '/' && !in_class {
+            st.pos = lx_skip_ident(st, i + 1)
+            lx_emit(mut st, .Regex, start, start, st.pos)
+            return
+        }
+        i += 1
+    }
+    lx_diag(mut st, start, "unterminated regular expression")
+    st.pos = i
+    lx_emit(mut st, .Regex, start, start, i)
+}
+
+priv fn lx_at(st: LxState, p: u64, s: str) -> bool {
+    if p + s.len() > st.src.len() { return false }
+    for k in 0..s.len() {
+        if st.src.byte(p + k) != s.byte(k) { return false }
+    }
+    true
+}
+
+/// Length of the punctuator at `p` (longest match), or 0 for a byte that is not one.
+priv fn lx_punct_len(st: LxState, p: u64) -> u64 {
+    let c = st.src.byte(p)
+    if c == '>' {
+        if lx_at(st, p, ">>>=") { return 4 }
+        if lx_at(st, p, ">>>") || lx_at(st, p, ">>=") { return 3 }
+        if lx_at(st, p, ">>") || lx_at(st, p, ">=") { return 2 }
+        return 1
+    }
+    if c == '.' { return if lx_at(st, p, "...") { 3 } else { 1 } }
+    if c == '?' {
+        if lx_at(st, p, "??=") { return 3 }
+        if lx_at(st, p, "??") { return 2 }
+        // `a?.5:b` is a conditional, not optional chaining.
+        if lx_at(st, p, "?.") && !lx_is_digit(lx_byte_at(st, p + 2)) { return 2 }
+        return 1
+    }
+    let d = lx_byte_at(st, p + 1)
+    let e = lx_byte_at(st, p + 2)
+    match c {
+        '=' => if d == '=' && e == '=' { 3 } else if d == '=' || d == '>' { 2 } else { 1 }
+        '!' => if d == '=' && e == '=' { 3 } else if d == '=' { 2 } else { 1 }
+        '*' => if d == '*' && e == '=' { 3 } else if d == '*' || d == '=' { 2 } else { 1 }
+        '<' => if d == '<' && e == '=' { 3 } else if d == '<' || d == '=' { 2 } else { 1 }
+        '&' => if d == '&' && e == '=' { 3 } else if d == '&' || d == '=' { 2 } else { 1 }
+        '|' => if d == '|' && e == '=' { 3 } else if d == '|' || d == '=' { 2 } else { 1 }
+        '+' => if d == '+' || d == '=' { 2 } else { 1 }
+        '-' => if d == '-' || d == '=' { 2 } else { 1 }
+        '/' | '%' | '^' => if d == '=' { 2 } else { 1 }
+        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '~' | ':' | '@' | '#' => 1
+        _ => 0
+    }
+}
+
+/// One step inside a JSX tag (`<name attr="v" {...spread} />`).
+priv fn lx_tag_step(mut st: LxState) {
+    let n = st.src.len()
+    let c = st.src.byte(st.pos)
+    if lx_is_space(c) {
+        st.pos += 1
+        return
+    }
+    if c == '/' && lx_byte_at(st, st.pos + 1) == '*' {
+        let _ = lx_skip_trivia(mut st)
+        return
+    }
+    let start = st.pos
+    if lx_is_ident_start(c) {
+        let i = start + 1
+        while i < n && (lx_is_ident_char(st.src.byte(i)) || st.src.byte(i) == '-' || st.src.byte(i) == ':' || st.src.byte(i) == '.') { i += 1 }
+        st.pos = i
+        lx_emit(mut st, .Ident, start, start, i)
+        return
+    }
+    if c == '"' || c == '\'' {
+        lx_string(mut st, c, true)
+        return
+    }
+    st.pos += 1
+    lx_emit(mut st, .Punct, start, start, st.pos)
+    let top = lx_top(st)
+    if c == '{' {
+        st.frames.push(LxFrame { mode: LX_JSXEXPR })
+    } else if c == '/' {
+        if !top.closing { lx_set_top(mut st, LxFrame { selfclose: true, ..top }) }
+    } else if c == '>' {
+        lx_pop(mut st)
+        if top.closing {
+            if lx_top(st).mode == LX_CHILDREN { lx_pop(mut st) }
+        } else if !top.selfclose {
+            st.frames.push(LxFrame { mode: LX_CHILDREN })
+        }
+        // A finished element is a value: a following `/` is division.
+        let now = lx_top(st).mode
+        if now != LX_TAG && now != LX_CHILDREN { st.regex_ok = false }
+    }
+}
+
+/// One step among JSX children: text, `{expression}` or a nested/closing tag.
+priv fn lx_children_step(mut st: LxState) {
+    let n = st.src.len()
+    let start = st.pos
+    let c = st.src.byte(start)
+    if c == '{' {
+        st.pos += 1
+        lx_emit(mut st, .Punct, start, start, st.pos)
+        st.frames.push(LxFrame { mode: LX_JSXEXPR })
+        return
+    }
+    if c == '<' {
+        st.pos += 1
+        lx_emit(mut st, .Punct, start, start, st.pos)
+        st.frames.push(LxFrame { mode: LX_TAG, closing: lx_byte_at(st, st.pos) == '/' })
+        return
+    }
+    let i = start
+    let blank = true
+    while i < n && st.src.byte(i) != '{' && st.src.byte(i) != '<' {
+        let b = st.src.byte(i)
+        if !lx_is_space(b) { blank = false }
+        if b == '\n' || b == '\r' { st.nl = true }
+        i += 1
+    }
+    st.pos = i
+    if !blank { lx_emit(mut st, .JsxText, start, start, i) }
+}

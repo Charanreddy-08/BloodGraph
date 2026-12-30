@@ -1,0 +1,194 @@
+/// The incremental index job shared by the CLI, the desktop app and the MCP server.
+///
+/// `IndexJob.start` scans and loads the previous index, `step` reuses or parses a bounded chunk of
+/// files (parsing in parallel), and `finish` rebuilds the whole graph from the complete facts set
+/// and stores everything in one transaction. Because the graph is always rebuilt from facts, an
+/// incremental run produces exactly the graph a full run would. Between steps a caller can show
+/// progress or `cancel`; a cancelled or crashed run leaves the previous index intact, and a run
+/// still marked `running` forces the next run to re-parse everything.
+namespace bloodgraph.index
+
+pub struct IndexOptions {
+    pub scan: ScanOptions = ScanOptions {}
+    /// Ignore stored facts and parse every file.
+    pub full: bool = false
+    /// Parser worker threads (1 = sequential).
+    pub concurrency: u64 = 4
+    /// Files handled per `step`.
+    pub chunk: u64 = 64
+}
+
+pub struct IndexStats {
+    pub parsed: u64 = 0
+    pub reused: u64 = 0
+    pub removed: u64 = 0
+    pub skipped: u64 = 0
+    pub diagnostics: u64 = 0
+    pub total_files: u64 = 0
+    pub source_files: u64 = 0
+    /// True when an interrupted earlier run forced a full rebuild.
+    pub recovered: bool = false
+}
+
+pub struct IndexJob {
+    pub root: str
+    pub opts: IndexOptions
+    pub scan: ScanResult
+    pub project: Project
+    pub run_id: i64 = 0
+    /// Next index into `scan.files`.
+    pub next: u64 = 0
+    pub stats: IndexStats = IndexStats {}
+    priv old: Map<str, FileRecord> = Map.new()
+    priv old_facts: Map<str, bloodgraph.FileFacts> = Map.new()
+    /// Facts of an old file by content hash, so a renamed file is not re-parsed.
+    priv by_hash: Map<str, str> = Map.new()
+    priv old_records: Vec<FileRecord> = []
+    priv records: Vec<FileRecord> = []
+    priv facts: Vec<bloodgraph.FileFacts> = []
+    /// Indices into records/facts that must be written.
+    priv dirty: Vec<u64> = []
+}
+
+pub struct IndexResult {
+    pub graph: bloodgraph.Graph
+    pub facts: Vec<bloodgraph.FileFacts>
+    pub scan: ScanResult
+    pub project: Project
+    pub stats: IndexStats
+    pub changes: Vec<FileChange>
+}
+
+/// Where the index database for `root` lives; creates its directory.
+pub fn prepare_index_dir(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let p = index_path_for(root)
+    if p.is_empty() { fail StoreError { msg: "no index location outside '$root' (set BLOODGRAPH_HOME to a directory outside it)" } }
+    std.sys.Fs.make_dir_all(bloodgraph.dir_of(p))?
+    p
+}
+
+/// Starts a run: opens the schema, scans, loads the project config and the previous index.
+pub fn IndexJob.start(root: str, opts: IndexOptions, now_ns: i64) -> IndexJob needs { std.sys.Fs, sql.Db } fails { sql.Error, StoreError } {
+    store_open()?
+    let recovered = interrupted_runs()? > 0
+    let s = scan(root, opts.scan)
+    let project = load_project(root, s)
+    let j = IndexJob { root: root.clone(), opts: opts.clone(), scan: s, project }
+    j.stats.recovered = recovered
+    j.stats.total_files = j.scan.total_files
+    j.stats.source_files = j.scan.files.len()
+    j.stats.skipped = j.scan.skipped.len()
+    j.old_records = load_records()?
+    for r in j.old_records { j.old.insert(r.path.clone(), r.clone()) }
+    if !opts.full && !recovered {
+        for f in load_facts()? { j.old_facts.insert(f.path.clone(), f.clone()) }
+        for r in j.old_records {
+            if j.old_facts.contains(r.path) { j.by_hash.insert(r.hash.clone(), r.path.clone()) }
+        }
+    }
+    j.run_id = begin_run(now_ns)?
+    j
+}
+
+pub fn IndexJob.done(j: IndexJob) -> bool { j.next >= j.scan.files.len() }
+
+/// Fraction of files handled, 0..1.
+pub fn IndexJob.progress(j: IndexJob) -> f64 {
+    if j.scan.files.is_empty() { return 1.0 }
+    j.next.to_f64() / j.scan.files.len().to_f64()
+}
+
+/// One file waiting to be parsed.
+priv struct IxParse { ix: u64, path: str, lang: bloodgraph.Lang, src: str }
+
+priv fn ix_unreadable(path: str, lang: bloodgraph.Lang, msg: str) -> bloodgraph.FileFacts {
+    bloodgraph.FileFacts { path: path.clone(), lang, diagnostics: [bloodgraph.Diagnostic { msg: msg.clone() }] }
+}
+
+/// Handles the next chunk of files; returns true when every file has been handled.
+pub fn IndexJob.step(mut j: IndexJob) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let end = std.num.min(j.next + j.opts.chunk, j.scan.files.len())
+    let todo: Vec<IxParse> = []
+    for i in j.next..end {
+        let f = j.scan.files[i]
+        let lang_label = bloodgraph.Lang.label(f.lang)
+        let rec = FileRecord { path: f.path.clone(), lang: lang_label.clone(), size: f.size, mtime_ns: f.mtime_ns, hash: "" }
+        if j.old.lookup(f.path) is .Some(o) && o.size == f.size && o.mtime_ns == f.mtime_ns && o.lang == lang_label && j.old_facts.lookup(f.path) is .Some(fa) {
+            rec.hash = o.hash.clone()
+            j.records.push(rec)
+            j.facts.push(fa)
+            j.stats.reused += 1
+            continue
+        }
+        let src_opt: Option<str> = try read_source(j.root, f.path)
+        let src = match move src_opt {
+            .Some(t) => t
+            .None => {
+                rec.hash = "unreadable"
+                j.dirty.push(j.records.len())
+                j.records.push(rec)
+                j.facts.push(ix_unreadable(f.path, f.lang, "file could not be read as UTF-8 text"))
+                continue
+            }
+        }
+        rec.hash = fingerprint(src)
+        if j.by_hash.lookup(rec.hash) is .Some(old_path) && j.old_facts.lookup(old_path) is .Some(fa) && fa.lang == f.lang {
+            // Same content as an old file (unchanged, touched, or renamed): reuse its facts.
+            let reused = fa.clone()
+            reused.path = f.path.clone()
+            j.dirty.push(j.records.len())
+            j.records.push(rec)
+            j.facts.push(reused)
+            j.stats.reused += 1
+            continue
+        }
+        todo.push(IxParse { ix: j.records.len(), path: f.path.clone(), lang: f.lang, src })
+        j.dirty.push(j.records.len())
+        j.records.push(rec)
+        j.facts.push(bloodgraph.FileFacts { path: f.path.clone(), lang: f.lang })
+    }
+    let parsed: Vec<bloodgraph.FileFacts> = if j.opts.concurrency > 1u64 && todo.len() > 1u64 {
+        std.tasks.par_map(todo.view_of()) { t => bloodgraph.extract(t.path, t.lang, t.src) }
+    } else {
+        [bloodgraph.extract(t.path, t.lang, t.src) for t in todo]
+    }
+    for k in 0..todo.len() {
+        j.facts[todo[k].ix] = parsed[k].clone()
+        j.stats.parsed += 1
+    }
+    j.next = end
+    j.done()
+}
+
+/// Abandons the run; the stored index is untouched.
+pub fn IndexJob.cancel(j: IndexJob, now_ns: i64) needs { sql.Db } fails { sql.Error } {
+    finish_run(j.run_id, now_ns, "cancelled", j.stats.parsed, j.stats.reused, 0)?
+}
+
+/// Builds the graph and stores the run in one transaction.
+pub fn IndexJob.finish(mut j: IndexJob, now_ns: i64) -> IndexResult needs { sql.Db } fails { sql.Error } {
+    let present: Set<str> = Set.new()
+    for r in j.records { let _ = present.insert(r.path.clone()) }
+    let removed: Vec<str> = []
+    for r in j.old_records {
+        if !present.contains(r.path) { removed.push(r.path.clone()) }
+    }
+    j.stats.removed = removed.len()
+    let g = bloodgraph.build_graph(j.project.name, j.facts, j.project.cfg)
+    let recs: Vec<FileRecord> = [j.records[i].clone() for i in j.dirty]
+    let fs: Vec<bloodgraph.FileFacts> = [j.facts[i].clone() for i in j.dirty]
+    save_index(recs, fs, removed, g)?
+    set_meta("total_files", "${j.scan.total_files}")?
+    set_meta("repo_name", j.project.name)?
+    for f in j.facts { j.stats.diagnostics += f.diagnostics.len() }
+    finish_run(j.run_id, now_ns, "complete", j.stats.parsed, j.stats.reused, j.stats.removed)?
+    let changes = [c.clone() for c in diff_records(j.old_records, j.records) if c.kind != .Unchanged]
+    IndexResult { graph: g, facts: std.mem.take(mut j.facts), scan: j.scan.clone(), project: j.project.clone(), stats: j.stats.clone(), changes }
+}
+
+/// Runs a whole index pass.
+pub fn index_repo(root: str, opts: IndexOptions) -> IndexResult needs { std.sys.Fs, std.sys.Clock, sql.Db, std.tasks.Tasks } fails { sql.Error, StoreError } {
+    let j = IndexJob.start(root, opts, std.sys.Clock.now().to_i64())?
+    while !j.step() {}
+    j.finish(std.sys.Clock.now().to_i64())?
+}

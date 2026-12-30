@@ -1,0 +1,121 @@
+/// Language-independent facts extracted from one source file. Every parser produces `FileFacts`;
+/// the resolver, graph builder and index only ever consume these types, so adding a language
+/// means adding a `Lang` variant and an extractor, nothing else. See docs/parser-design.md.
+namespace bloodgraph
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Lang { JavaScript, TypeScript, Jsx, Tsx }
+
+pub fn Lang.label(l: Lang) -> str {
+    match l {
+        .JavaScript => "javascript"
+        .TypeScript => "typescript"
+        .Jsx => "jsx"
+        .Tsx => "tsx"
+    }
+}
+
+/// Language for a file by extension, or `.None` if unsupported. `.d.ts` counts as TypeScript.
+pub fn lang_for_path(path: str) -> Option<Lang> {
+    if path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".cts") { return .Some(.TypeScript) }
+    if path.ends_with(".tsx") { return .Some(.Tsx) }
+    if path.ends_with(".jsx") { return .Some(.Jsx) }
+    if path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") { return .Some(.JavaScript) }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ImportKind {
+    /// `import x from "m"`, `import { a } from "m"`, `import * as ns from "m"`.
+    Static
+    /// `import "m"` (side effects only, no bindings).
+    SideEffect
+    /// `import("m")` with a string-literal argument.
+    Dynamic
+    /// `require("m")` with a string-literal argument.
+    Require
+    /// `export { a } from "m"`, `export * as ns from "m"`.
+    ReExport
+    /// `export * from "m"`.
+    ReExportAll
+    /// `import x = require("m")` (TypeScript).
+    ImportEquals
+}
+
+/// One module reference found in source.
+@derive(Eq, Show, std.Json)
+pub struct ImportRef {
+    /// Specifier text exactly as written, without quotes.
+    pub spec: str
+    pub kind: ImportKind
+    /// Imported binding names as seen by the exporting module: `default`, `*` (namespace), or the name.
+    pub names: Vec<str> = []
+    /// Local binding names, index-aligned with `names` (`import { a as b }` gives names=[a], locals=[b]).
+    pub locals: Vec<str> = []
+    /// `import type` / `export type ... from`, or every named binding is `type`.
+    pub type_only: bool = false
+    pub loc: Loc = Loc {}
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SymbolKind { Function, Class, Interface, TypeAlias, Enum, Method, Constant, Variable, Namespace }
+
+/// A declaration.
+@derive(Eq, Show, std.Json)
+pub struct Symbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub loc: Loc = Loc {}
+    /// Exported from the module (named or default).
+    pub exported: bool = false
+    pub default_export: bool = false
+    /// Enclosing class/interface name for methods; empty for top-level declarations.
+    pub parent: str = ""
+    /// Names after `extends` (class or interface), as written (may be dotted, e.g. `ns.Base`).
+    pub extends: Vec<str> = []
+    /// Names after `implements`.
+    pub implements: Vec<str> = []
+}
+
+/// One exported name (including re-exports, which also appear in `imports` with kind ReExport/ReExportAll).
+@derive(Eq, Show, std.Json)
+pub struct ExportRef {
+    /// Exported name (`default` for default exports, `*` for `export * from`).
+    pub name: str
+    /// Local name it refers to, if different (`export { a as b }` gives name=b, local=a).
+    pub local: str = ""
+    /// Re-export source specifier, empty for local exports.
+    pub from: str = ""
+    pub type_only: bool = false
+    pub loc: Loc = Loc {}
+}
+
+/// A call expression `callee(...)` or `new callee(...)`. Best-effort, syntactic only.
+@derive(Eq, Show, std.Json)
+pub struct CallRef {
+    /// Callee as written: `foo`, `obj.method`, `ns.fn` (identifiers and dots only).
+    pub callee: str
+    /// Name of the enclosing top-level declaration (or `Class.method`), empty at module level.
+    pub caller: str = ""
+    pub loc: Loc = Loc {}
+}
+
+/// A problem found while extracting: unterminated literal, unbalanced braces, unsupported syntax.
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub loc: Loc = Loc {}
+    pub msg: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileFacts {
+    /// Repository-relative path with `/` separators.
+    pub path: str
+    pub lang: Lang
+    pub imports: Vec<ImportRef> = []
+    pub exports: Vec<ExportRef> = []
+    pub symbols: Vec<Symbol> = []
+    pub calls: Vec<CallRef> = []
+    pub diagnostics: Vec<Diagnostic> = []
+    pub lines: u64 = 0
+}

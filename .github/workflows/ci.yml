@@ -1,0 +1,38 @@
+name: ci
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    env: { BLOOD_VERSION: "0.0.26", BLOOD_CC: /usr/bin/clang-19 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood (checksum-verified)
+        run: |
+          archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          curl -fsSLO "$base/$archive" && curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p ~/.local/blood && tar -xzf "$archive" -C ~/.local/blood
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      # The desktop UI needs Clang 19+ (docs/development.md); wgpu-native is not installed, so the
+      # UI builds without its renderer (headless tests still run).
+      - run: sudo apt-get update && sudo apt-get install -y clang-19 git libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
+      - run: blood --version
+      # Per member: a bare workspace-wide `blood check` also checks the walk dependency without its FFI grant.
+      - name: Check and lint
+        run: for m in core index cli desktop; do blood check $m && blood lint $m || exit 1; done
+      - run: blood test
+      - run: blood build bloodgraph.cli.main --release -o build/bloodgraph
+      - name: CLI end-to-end demo
+        run: bash scripts/demo.sh build/bloodgraph
+      - name: Benchmark smoke (1000 files)
+        run: bash bench/run.sh build/bloodgraph 1000
+  vscode:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: node --test
+        working-directory: vscode

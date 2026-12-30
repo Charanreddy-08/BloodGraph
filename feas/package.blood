@@ -1,0 +1,9 @@
+/// Phase 0 feasibility: a native window with a pannable, zoomable graph canvas.
+Package {
+    name: "feas"
+    entry: "feas.main"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

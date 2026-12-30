@@ -1,0 +1,92 @@
+/// `bloodgraph mcp`: a local MCP server over stdio exposing the same engine to AI agents.
+/// Source code never leaves the machine: tools return paths, names, locations and graph facts.
+namespace bloodgraph.cli
+
+@derive(std.Json) priv struct McpQuery { query: str, @std.Json(default: true) limit: u64 }
+@derive(std.Json) priv struct McpFile { file: str, @std.Json(default: true) transitive: bool }
+@derive(std.Json) priv struct McpPath { from: str, to: str }
+@derive(std.Json) priv struct McpImpact { @std.Json(default: true) files: Vec<str>, @std.Json(default: true) base: str }
+@derive(std.Json) priv struct McpNone {}
+
+priv fn mcp_tool(name: str, desc: str, schema: str) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), desc.clone(), mcp.Schema.parse(schema)?)
+}
+
+priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let file = r#"{"type":"object","properties":{"file":{"type":"string","description":"repository-relative path"},"transitive":{"type":"boolean"}},"required":["file"]}"#
+    let none = r#"{"type":"object","properties":{}}"#
+    let cat = mcp.Catalog.new(tools: [
+        mcp_tool("search_symbols", "Fuzzy search files, symbols and external packages.", r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#)?,
+        mcp_tool("get_file_dependencies", "Files and packages a file depends on.", file)?,
+        mcp_tool("get_file_dependents", "Files that depend on a file.", file)?,
+        mcp_tool("find_dependency_path", "Shortest dependency path between two files.", r#"{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}"#)?,
+        mcp_tool("get_repository_architecture", "Architecture metrics and Markdown report.", none)?,
+        mcp_tool("analyze_change_impact", "Potential static impact of changed files (explicit files, a git base, or the git working tree).", r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"base":{"type":"string"}}}"#)?,
+        mcp_tool("find_circular_dependencies", "Circular dependency groups between files.", none)?,
+        mcp_tool("get_architecture_violations", "Violations of the rules in bloodgraph.yaml.", none)?,
+    ])?
+    cat
+}
+
+priv fn mcp_run(root: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let r = try {
+        let l = load(root, true, false)?
+        let o = match call.name {
+            "search_symbols" => {
+                let q = call.decode<McpQuery>() catch { std.json.Bad { .. } => fail usage("expected {query}") }
+                cmd_search(l, q.query, [], if q.limit == 0 { 20 } else { q.limit }, true)?
+            }
+            "get_file_dependencies" => {
+                let q = call.decode<McpFile>() catch { std.json.Bad { .. } => fail usage("expected {file}") }
+                cmd_neighbours(l, q.file, false, q.transitive, true)?
+            }
+            "get_file_dependents" => {
+                let q = call.decode<McpFile>() catch { std.json.Bad { .. } => fail usage("expected {file}") }
+                cmd_neighbours(l, q.file, true, q.transitive, true)?
+            }
+            "find_dependency_path" => {
+                let q = call.decode<McpPath>() catch { std.json.Bad { .. } => fail usage("expected {from,to}") }
+                cmd_path(l, q.from, q.to, true)?
+            }
+            "get_repository_architecture" => {
+                let m = bloodgraph.compute_metrics(l.graph, l.total_files)
+                Outcome { text: bloodgraph.report_markdown(l.graph, l.name, m, bloodgraph.cycles(l.graph, bloodgraph.DEP_EDGES)) }
+            }
+            "analyze_change_impact" => {
+                let q = call.decode<McpImpact>() catch { std.json.Bad { .. } => fail usage("expected {files?, base?}") }
+                let base: Option<str> = if q.base.is_empty() { .None } else { .Some(q.base.clone()) }
+                let (changed, what) = changed_files(root, q.files, base, .None)?
+                cmd_impact(l, changed, what, false, true)
+            }
+            "find_circular_dependencies" => cmd_cycles(l, false, true)
+            "get_architecture_violations" => cmd_validate(l, std.path.join(root, "bloodgraph.yaml"), false, true)?
+            _ => fail usage("unknown tool '${call.name}'")
+        }
+        o.text
+    }
+    match move r {
+        .Ok(text) => mcp.Tool.Result.text(text)
+        .Err(e) => mcp.Tool.Result.error(e.message)
+    }
+}
+
+/// Serves until stdin closes; returns the exit code.
+pub fn serve_mcp(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodgraph", VERSION.clone()), mcp_catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = mcp_run(root, call)
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodgraph mcp: $message"); 3 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodgraph mcp: $message"); 3 }
+    }
+}

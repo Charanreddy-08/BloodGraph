@@ -1,0 +1,242 @@
+namespace bloodgraph.index
+
+/// Writes `text` to `rel` under `root`, creating parent directories.
+priv fn ix_t_put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(root, rel)
+    let parent = std.path.parent(p) ?? root.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(p, text)?
+}
+
+/// The fixture tree from the module brief.
+priv fn ix_t_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ix_t_put(root, "src/a.ts", "export const a = 1\n")?
+    ix_t_put(root, "src/b.tsx", "export const B = () => null\n")?
+    ix_t_put(root, "lib/c.js", "module.exports = 1\n")?
+    ix_t_put(root, "node_modules/x/index.js", "x\n")?
+    ix_t_put(root, "dist/out.js", "out\n")?
+    ix_t_put(root, ".gitignore", "generated/\n*.log\n")?
+    ix_t_put(root, "generated/g.ts", "g\n")?
+    ix_t_put(root, "debug.log", "log\n")?
+    std.sys.Fs.write(std.path.join(root, "src/blob.js"), [97u8, 0u8, 98u8])?
+    let big = ""
+    for _ in 0..200 { big.push("// padding padding padding padding\n") }
+    ix_t_put(root, "src/big.ts", big)?
+    ix_t_put(root, ".secret/s.ts", "s\n")?
+    ix_t_put(root, "package.json", "{}\n")?
+    ix_t_put(root, "tsconfig.json", "{}\n")?
+    ix_t_put(root, "app.min.js", "m\n")?
+    ix_t_put(root, "README.md", "r\n")?
+}
+
+priv fn ix_t_read_fails(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let r: Option<str> = try read_source(root, path)
+    r.is_none()
+}
+
+priv fn ix_t_paths(r: ScanResult) -> Vec<str> { [f.path.clone() for f in r.files] }
+
+test "index: scan fixture tree gives exact files, skipped, extras and totals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        ix_t_tree(root)?
+        let r = scan(root, ScanOptions { max_file_bytes: 1024 })
+        assert ix_t_paths(r) == ["lib/c.js", "src/a.ts", "src/b.tsx"]
+        assert r.files[0].lang == .JavaScript
+        assert r.files[1].lang == .TypeScript
+        assert r.files[2].lang == .Tsx
+        assert r.files[1].size == 19
+        assert r.files[1].mtime_ns > 0
+        assert [s.path.clone() for s in r.skipped] == ["src/big.ts", "src/blob.js"]
+        assert r.skipped[0].reason.starts_with("too large")
+        assert r.skipped[1].reason.starts_with("binary")
+        assert r.extra_files == ["package.json", "tsconfig.json"]
+        // a.ts b.tsx c.js blob.js big.ts package.json tsconfig.json README.md
+        assert r.total_files == 8
+        assert r.errors.is_empty()
+        assert r.root == root
+    }
+}
+
+test "index: scan include_hidden and disabled gitignore widen the walk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        ix_t_tree(root)?
+        let r = scan(root, ScanOptions { include_hidden: true, respect_gitignore: false })
+        assert ix_t_paths(r) == [".secret/s.ts", "generated/g.ts", "lib/c.js", "src/a.ts", "src/b.tsx", "src/big.ts"]
+        assert [s.path.clone() for s in r.skipped] == ["src/blob.js"]
+    }
+}
+
+test "index: scan custom ignore globs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        ix_t_tree(root)?
+        ix_t_put(root, "src/a.test.ts", "t\n")?
+        let r = scan(root, ScanOptions { ignore: ["lib/", "*.test.ts", "/tsconfig.json"] })
+        assert ix_t_paths(r) == ["src/a.ts", "src/b.tsx", "src/big.ts"]
+        assert r.extra_files == ["package.json"]
+    }
+}
+
+test "index: scan of a missing root reports an error and no files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let r = scan(std.path.join(std.r#test.TempDir.path(td), "nope"), ScanOptions {})
+        assert r.files.is_empty()
+        assert r.total_files == 0
+        assert !r.errors.is_empty()
+    }
+}
+
+test "index: read_source reads files and refuses escaping paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        ix_t_tree(root)?
+        assert read_source(root, "src/a.ts")? == "export const a = 1\n"
+        assert ix_t_read_fails(root, "../x.ts")
+        assert ix_t_read_fails(root, "/etc/passwd")
+        assert ix_t_read_fails(root, "src/../src/a.ts")
+        assert ix_t_read_fails(root, "")
+        assert ix_t_read_fails(root, "src/missing.ts")
+    }
+}
+
+test "index: fingerprint is stable FNV-1a hex" {
+    assert fingerprint("") == "cbf29ce484222325"
+    assert fingerprint("a") == "af63dc4c8601ec8c"
+    assert fingerprint("hello") == fingerprint("hello")
+    assert fingerprint("hello") != fingerprint("hellp")
+    assert fingerprint("héllo").len() == 16
+}
+
+priv fn ix_t_rec(path: str, hash: str) -> FileRecord {
+    FileRecord { path: path.clone(), lang: "typescript", size: 1, mtime_ns: 0, hash: hash.clone() }
+}
+
+test "index: diff_records add modify delete rename unchanged" {
+    let old: Vec<FileRecord> = [ix_t_rec("a.ts", "1"), ix_t_rec("b.ts", "2"), ix_t_rec("c.ts", "3"), ix_t_rec("d.ts", "4")]
+    let new: Vec<FileRecord> = [ix_t_rec("a.ts", "1"), ix_t_rec("b.ts", "22"), ix_t_rec("e.ts", "4"), ix_t_rec("f.ts", "5")]
+    let d = diff_records(old, new)
+    assert d == [
+        FileChange { kind: .Unchanged, path: "a.ts" },
+        FileChange { kind: .Modified, path: "b.ts" },
+        FileChange { kind: .Deleted, path: "c.ts" },
+        FileChange { kind: .Renamed, path: "e.ts", old_path: "d.ts" },
+        FileChange { kind: .Added, path: "f.ts" },
+    ]
+}
+
+test "index: diff_records pairs duplicate hashes deterministically" {
+    let old: Vec<FileRecord> = [ix_t_rec("z.ts", "h"), ix_t_rec("y.ts", "h")]
+    let new: Vec<FileRecord> = [ix_t_rec("b.ts", "h"), ix_t_rec("a.ts", "h"), ix_t_rec("c.ts", "h")]
+    let d = diff_records(old, new)
+    assert d == [
+        FileChange { kind: .Renamed, path: "a.ts", old_path: "y.ts" },
+        FileChange { kind: .Renamed, path: "b.ts", old_path: "z.ts" },
+        FileChange { kind: .Added, path: "c.ts" },
+    ]
+    assert diff_records([], []).is_empty()
+}
+
+test "index: diff_records property: identity is all unchanged, empty old is all added" (seed: u64) {
+    let recs: Vec<FileRecord> = []
+    let x: u64 = (seed * 2654435761 + 1) % 2147483648
+    for i in 0..20 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        recs.push(ix_t_rec("f${x % 1000}_$i.ts", "${x % 7}"))
+    }
+    let same = diff_records(recs, recs)
+    assert same.len() == recs.len()
+    assert same.all { c => c.kind == .Unchanged }
+    let added = diff_records([], recs)
+    assert added.all { c => c.kind == .Added }
+    let gone = diff_records(recs, [])
+    assert gone.all { c => c.kind == .Deleted }
+    for i in 1..added.len() { assert added[i - 1].path < added[i].path }
+}
+
+/// Reference pairing (the original quadratic rule): each deleted path, in path order, takes the
+/// first unpaired added path (in path order) with the same hash.
+priv fn ix_t_ref_diff(old: Vec<FileRecord>, new: Vec<FileRecord>) -> Vec<FileChange> {
+    let old_paths: Set<str> = Set.new()
+    for r in old { let _ = old_paths.insert(r.path.clone()) }
+    let new_paths: Set<str> = Set.new()
+    for r in new { let _ = new_paths.insert(r.path.clone()) }
+    let out: Vec<FileChange> = []
+    let added: Vec<FileRecord> = [r.clone() for r in new if !old_paths.contains(r.path)]
+    added.sort_by { a, b => a.path.cmp(b.path) }
+    let deleted: Vec<FileRecord> = [r.clone() for r in old if !new_paths.contains(r.path)]
+    deleted.sort_by { a, b => a.path.cmp(b.path) }
+    for r in new {
+        for o in old {
+            if o.path == r.path {
+                out.push(FileChange { kind: if o.hash == r.hash { ChangeKind.Unchanged } else { ChangeKind.Modified }, path: r.path.clone() })
+            }
+        }
+    }
+    let paired: Vec<bool> = Vec.filled(added.len(), false)
+    for d in deleted {
+        let hit: Option<u64> = .None
+        for i in 0..added.len() {
+            if hit.is_none() && !paired[i] && added[i].hash == d.hash { hit = .Some(i) }
+        }
+        if hit is .Some(i) {
+            paired[i] = true
+            out.push(FileChange { kind: .Renamed, path: added[i].path.clone(), old_path: d.path.clone() })
+        } else {
+            out.push(FileChange { kind: .Deleted, path: d.path.clone() })
+        }
+    }
+    for i in 0..added.len() {
+        if !paired[i] { out.push(FileChange { kind: .Added, path: added[i].path.clone() }) }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+test "index: diff_records property: matches the reference pairing on colliding hashes" (seed: u64) {
+    let x: u64 = (seed * 2654435761 + 7) % 2147483648
+    let old: Vec<FileRecord> = []
+    let new: Vec<FileRecord> = []
+    for i in 0..40 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        // Few distinct hashes so renames compete for the same content.
+        if x % 3 != 0 { old.push(ix_t_rec("p${(x / 7) % 30}_$i.ts", "${x % 4}")) }
+        x = (x * 1103515245 + 12345) % 2147483648
+        if x % 3 != 0 { new.push(ix_t_rec("p${(x / 7) % 30}_$i.ts", "${x % 4}")) }
+    }
+    let d = diff_records(old, new)
+    assert d == ix_t_ref_diff(old, new)
+    for i in 1..d.len() { assert d[i - 1].path < d[i].path }
+}
+
+test "index: scan excludes nested build dirs and generated or bundled names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ix-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        ix_t_put(root, "src/ok.ts", "k\n")?
+        ix_t_put(root, "src/build/x.ts", "x\n")?
+        ix_t_put(root, "pkg/a/node_modules/y/i.js", "y\n")?
+        ix_t_put(root, "src/api.generated.ts", "g\n")?
+        ix_t_put(root, "src/app.bundle.js", "b\n")?
+        ix_t_put(root, "src/app.js.map", "{}\n")?
+        ix_t_put(root, "yarn.lock", "l\n")?
+        ix_t_put(root, "src/buildx/z.ts", "z\n")?
+        ix_t_put(root, "tsconfig.base.json", "{}\n")?
+        let r = scan(root, ScanOptions {})
+        assert ix_t_paths(r) == ["src/buildx/z.ts", "src/ok.ts"]
+        assert r.extra_files == ["tsconfig.base.json"]
+        assert r.total_files == 3
+    }
+}

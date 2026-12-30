@@ -1,0 +1,63 @@
+namespace bloodgraph.cli
+
+priv fn cl_t_copy_sample(dst: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = "examples/sample-typescript-app"
+    let s = bloodgraph.index.scan(src, bloodgraph.index.ScanOptions { respect_gitignore: false })
+    let paths: Vec<str> = [f.path.clone() for f in s.files]
+    for p in s.extra_files { paths.push(p.clone()) }
+    paths.push("bloodgraph.yaml")
+    for p in paths {
+        let to = std.path.join(dst, p)
+        std.sys.Fs.make_dir_all(bloodgraph.dir_of(to))?
+        std.sys.write_text(to, std.sys.Fs.read_text(std.path.join(src, p))?)?
+    }
+}
+
+test "cli: commands on the sample repository give the documented output and exit codes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bgcli")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.join("repo")?
+        cl_t_copy_sample(root)?
+        let home = td.join("home")?
+        provide { std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+            // keep the index inside the temp dir, never in the user's cache
+            std.sys.Env.Test.set("BLOODGRAPH_HOME", home.clone())
+            let ix = run_args(["-C", root.clone(), "index"])
+            assert ix.code == 0 && ix.text.contains("22 source files")
+
+            let deps = run_args(["-C", root.clone(), "deps", "src/controllers/orderController.ts"])
+            assert deps.code == 0
+            let lines = deps.text.trim_end().split("\n")
+            assert lines.contains("src/database/repository.ts")
+            assert lines.contains("express  [external]")
+            assert !lines.contains("src/controllers/orderController.ts")
+
+            let path = run_args(["-C", root.clone(), "--json", "path", "src/controllers/orderController.ts", "src/shared/money.ts"])
+            assert path.code == 0 && path.text.starts_with("{\"items\":[\"src/controllers/orderController.ts\"")
+
+            let cyc = run_args(["-C", root.clone(), "cycles", "--fail-on-cycles"])
+            assert cyc.code == 1 && cyc.text.starts_with("1 circular dependency group(s)")
+
+            let val = run_args(["-C", root.clone(), "validate"])
+            assert val.code == 1 && val.text.contains("Controllers must not access database directly")
+
+            let imp = run_args(["-C", root.clone(), "impact", "--file", "src/shared/money.ts"])
+            assert imp.code == 0 && imp.text.contains("src/services/orders/orderService.ts")
+
+            let imp2 = run_args(["-C", root.clone(), "--json", "impact", "--file", "./src/shared/money.ts"])
+            assert imp2.code == 0 && imp2.text.contains("\"changed\":[\"src/shared/money.ts\"]")
+
+            let nopath = run_args(["-C", root.clone(), "path", "src/shared/money.ts", "src/main.ts"])
+            assert nopath.code == 0 && nopath.text.starts_with("no dependency path")
+
+            let missing = run_args(["-C", root.clone(), "deps", "src/nope.ts"])
+            assert missing.code == 2 && missing.error
+
+            let bad = run_args(["-C", root.clone(), "frobnicate"])
+            assert bad.code == 2 && bad.error
+
+            assert std.sys.Fs.exists(home)?
+        }
+    }
+}

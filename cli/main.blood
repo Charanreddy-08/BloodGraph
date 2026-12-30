@@ -1,0 +1,89 @@
+/// The `bloodgraph` entry point: parse arguments, refresh the index, dispatch, print, exit.
+namespace bloodgraph.cli
+
+priv fn root_of(a: Args, positional: Option<str>) -> str {
+    if positional is .Some(p) { return p.clone() }
+    if a.root is .Some(r) { return r.clone() }
+    "."
+}
+
+/// Runs one parsed command line.
+pub fn execute(a: Args) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let refresh = !a.no_refresh
+    let json = a.json
+    match a.cmd {
+        .Index { path, full } => cmd_index(load(root_of(a, path), true, full)?, json)
+        .Open { path } => cmd_open(root_of(a, path))?
+        .Stats { path } => cmd_stats(load(root_of(a, path), refresh, false)?, json)
+        .Search { query, kind, limit } => cmd_search(load(root_of(a, .None), refresh, false)?, query, kind, limit, json)?
+        .Deps { file, transitive } => cmd_neighbours(load(root_of(a, .None), refresh, false)?, file, false, transitive, json)?
+        .Dependents { file, transitive } => cmd_neighbours(load(root_of(a, .None), refresh, false)?, file, true, transitive, json)?
+        .Path { from, to } => cmd_path(load(root_of(a, .None), refresh, false)?, from, to, json)?
+        .Cycles { path, fail_on_cycles } => cmd_cycles(load(root_of(a, path), refresh, false)?, fail_on_cycles, json)
+        .Impact { working_tree, base, head, file, markdown } => {
+            if working_tree && (base.is_some() || !file.is_empty()) { fail CliError { message: "--working-tree does not combine with --base or --file", code: 2 } }
+            if head.is_some() && base.is_none() { fail CliError { message: "--head needs --base", code: 2 } }
+            let root = root_of(a, .None)
+            let l = load(root, refresh, false)?
+            let (changed, what) = changed_files(root, file, base, head)?
+            cmd_impact(l, changed, what, markdown, json)
+        }
+        .Validate { path, rules, markdown } => {
+            let root = root_of(a, path)
+            let rp = rules ?? std.path.join(root, "bloodgraph.yaml")
+            cmd_validate(load(root, refresh, false)?, rp, markdown, json)?
+        }
+        .Export { format, output, full } => {
+            let root = root_of(a, .None)
+            let o = cmd_export(load(root, refresh, false)?, format, full, std.path.join(root, "bloodgraph.yaml"))?
+            if output is .Some(p) {
+                std.sys.write_text(p, o.text) catch { std.sys.IoError { .. } => fail CliError { message: "cannot write '$p'", code: 3 } }
+                Outcome { text: "wrote $p\n" }
+            } else { o }
+        }
+        .Mcp => {
+            let code = bloodgraph.cli.serve_mcp(root_of(a, .None))
+            Outcome { text: "", code }
+        }
+    }
+}
+
+/// Launches `bloodgraph-desktop` (looked up on PATH) on the repository.
+pub fn cmd_open(root: str) -> Outcome needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("bloodgraph-desktop")
+    std.sys.arg(mut cmd, root)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => fail CliError { message: "could not start bloodgraph-desktop (is it on PATH?)", code: 3 } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child, error: _ }) => {
+            std.sys.IoChild.abort(move child)
+            fail CliError { message: "could not detach bloodgraph-desktop", code: 3 }
+        }
+    }
+    Outcome { text: "opened $root in bloodgraph-desktop\n" }
+}
+
+/// Parses `argv` (without the program name) and runs it.
+pub fn run_args(argv: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let a = cli.parse<Args>(argv)?
+        execute(a)?
+    } catch {
+        CliError { message, code } => Outcome { text: "bloodgraph: ${message}\n", code, error: true },
+        u => {
+            let code = u.code
+            Outcome { text: cli.show(move u), code, error: code != 0 }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let o = provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_args(std.os.args()) }
+    if !o.error {
+        std.sys.Stdio.write_out(o.text) catch { std.sys.IoError { .. } => return 3 }
+    } else {
+        std.sys.Stdio.eprintln(o.text.trim_end())
+    }
+    o.code
+}

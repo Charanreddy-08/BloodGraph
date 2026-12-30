@@ -1,0 +1,25 @@
+namespace bloodgraph
+
+test "graph adjacency stays consistent and deduplicates" {
+    let g = Graph.new()
+    let a = g.add_node(.File, "file:a.ts", "a.ts", "a.ts")
+    let b = g.add_node(.File, "file:b.ts", "b.ts", "b.ts")
+    assert g.add_node(.File, "file:a.ts", "a.ts", "a.ts") == a
+    assert g.add_edge(Edge { from: a, to: b, kind: .Imports, detail: "./b" })
+    assert !g.add_edge(Edge { from: a, to: b, kind: .Imports, detail: "./b" })
+    assert !g.add_edge(Edge { from: a, to: 99, kind: .Imports })
+    assert g.targets(a, DEP_EDGES) == [b]
+    assert g.sources(b, DEP_EDGES) == [a]
+    assert g.targets(a, kind_bit(.Calls)).is_empty()
+    assert g.problems().is_empty()
+    assert g.file("b.ts") == .Some(b)
+}
+
+test "facts round-trip through json" {
+    let f = FileFacts { path: "src/a.ts", lang: .TypeScript, imports: [ImportRef { spec: "./b", kind: .Static, names: ["x"], locals: ["x"], loc: Loc { line: 1u32, col: 1u32 } }] }
+    let text = std.json.encode(f)
+    let back = std.json.decode<FileFacts>(text)?
+    assert back == f
+    assert lang_for_path("x/y.tsx") == .Some(.Tsx) && lang_for_path("a.css") == .None
+    assert node_kind_of(NodeKind.label(.Interface)) == .Some(.Interface)
+}

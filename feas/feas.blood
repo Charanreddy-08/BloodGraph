@@ -1,0 +1,131 @@
+namespace feas
+
+@derive(Copy, Eq)
+pub enum Msg { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up, Wheel { x: f32, y: f32, dy: f32 } }
+
+pub struct Pos { x: f32, y: f32 }
+
+pub struct State {
+    names: Vec<str>
+    pos: Vec<Pos>
+    edges: Vec<(u64, u64)>
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    zoom: f32 = 1.0
+    drag: i64 = -1
+    panning: bool = false
+    lx: f32 = 0.0
+    ly: f32 = 0.0
+    selected: i64 = -1
+    events: u64 = 0
+}
+
+pub fn demo() -> State {
+    State {
+        names: ["api", "auth", "orders", "users", "database"]
+        pos: [Pos { x: 80.0, y: 60.0 }, Pos { x: 320.0, y: 60.0 }, Pos { x: 80.0, y: 220.0 }, Pos { x: 320.0, y: 220.0 }, Pos { x: 200.0, y: 380.0 }]
+        edges: [(0u64, 1u64), (0u64, 2u64), (1u64, 3u64), (2u64, 4u64), (3u64, 4u64)]
+    }
+}
+
+const NW: f32 = 120.0
+const NH: f32 = 36.0
+
+pub fn hit(s: State, x: f32, y: f32) -> i64 {
+    let wx = (x - s.ox) / s.zoom
+    let wy = (y - s.oy) / s.zoom
+    for i in 0..s.pos.len() {
+        let p = s.pos[i]
+        if wx >= p.x && wx <= p.x + NW && wy >= p.y && wy <= p.y + NH { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let bg = ui.Color.from_rgb(0x0D0F13, 1.0)
+    let root = v.style(ui.Style { bg: .Some(bg) })
+    let vp = v.vp()
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        let hdr = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xE8EAF0, 1.0)), pad: ui.Insets.all(8.0) })
+        v.text("title", "BloodGraph feasibility  zoom=${s.zoom} events=${s.events} selected=${s.selected}", hdr)
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("graph", ui.Box { h: .Fill, style: clip }) { mut v =>
+            v.canvas("edges", ui.Size { w: vp.w, h: vp.h }) { mut c, _ =>
+                let red = ui.Color.from_rgb(0xDC3545, 1.0)
+                let st = ui.canvas.StrokeStyle { width: 2.0 * s.zoom, ink: red, caps: ui.CAP_ROUND }
+                for e in s.edges {
+                    let a = s.pos[e.0]
+                    let b = s.pos[e.1]
+                    let ax = s.ox + (a.x + NW / 2.0) * s.zoom
+                    let ay = s.oy + (a.y + NH) * s.zoom
+                    let bx = s.ox + (b.x + NW / 2.0) * s.zoom
+                    let by = s.oy + b.y * s.zoom
+                    c.cubic_bezier(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(ax, (ay + by) / 2.0), ui.canvas.Pt.new(bx, (ay + by) / 2.0), ui.canvas.Pt.new(bx, by), st)
+                    c.tri_solid(ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(bx - 5.0, by - 9.0), ui.canvas.Pt.new(bx + 5.0, by - 9.0), red, 0u32)
+                }
+            }
+            v.stack("nodes", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..s.pos.len() {
+                    let p = s.pos[i]
+                    let sel = s.selected == i.to_i64()
+                    let at = ui.Rect.new(s.ox + p.x * s.zoom, s.oy + p.y * s.zoom, NW * s.zoom, NH * s.zoom)
+                    let border = if sel { ui.Color.from_rgb(0xDC3545, 1.0) } else { ui.Color.from_rgb(0x303640, 1.0) }
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.from_rgb(0x1E222A, 1.0), radius: 6.0 * s.zoom, border_w: 1.5, border_color: border })
+                }
+                for i in 0..s.pos.len() {
+                    let p = s.pos[i]
+                    let at = ui.Rect.new(s.ox + (p.x + 10.0) * s.zoom, s.oy + (p.y + 9.0) * s.zoom, (NW - 20.0) * s.zoom, 20.0 * s.zoom)
+                    let _ = v.paint_text(s.names[i], ui.PaintText { at, color: ui.Color.from_rgb(0xE8EAF0, 1.0), font: ui.Font.sized(13.0 * s.zoom, ui.FACE_MEDIUM) })
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { .. } => .Send(Msg.Down { x: e.x, y: e.y })
+                    .Move => .Send(Msg.Move { x: e.x, y: e.y })
+                    .Up { .. } => .Send(Msg.Up)
+                    .Wheel { dy, .. } => .Send(Msg.Wheel { x: e.x, y: e.y, dy })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.events += 1
+    match msg {
+        .Down { x, y } => {
+            let h = hit(s, x, y)
+            s.selected = h
+            s.drag = h
+            s.panning = h < 0
+            s.lx = x
+            s.ly = y
+        }
+        .Move { x, y } => {
+            if s.drag >= 0 {
+                let i = s.drag.to_u64()
+                s.pos[i] = Pos { x: s.pos[i].x + (x - s.lx) / s.zoom, y: s.pos[i].y + (y - s.ly) / s.zoom }
+            } else if s.panning {
+                s.ox += x - s.lx
+                s.oy += y - s.ly
+            }
+            s.lx = x
+            s.ly = y
+        }
+        .Up => {
+            s.drag = -1
+            s.panning = false
+        }
+        .Wheel { x, y, dy } => {
+            let f: f32 = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }
+            let z = std.num.clamp(s.zoom * f, 0.2, 4.0)
+            s.ox = x - (x - s.ox) * (z / s.zoom)
+            s.oy = y - (y - s.oy) * (z / s.zoom)
+            s.zoom = z
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost } { ui.run("BloodGraph feasibility", 900.0, 600.0, demo(), draw, on) } }

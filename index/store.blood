@@ -1,0 +1,261 @@
+/// SQLite index storage over `sql.Db` (use `sql.sqlite.Open` for a file, `sql.sqlite.Memory` in
+/// tests): file records with their extracted facts, the graph, diagnostics, index runs, and UI
+/// state (layouts, saved views, preferences). All values are bound parameters, never pasted SQL.
+namespace bloodgraph.index
+
+/// Schema version this build reads and writes; a database with a newer one is refused.
+pub const SCHEMA_VERSION: i64 = 1
+
+/// The index cannot be used: newer schema, corrupt stored facts, or an inconsistent graph.
+@derive(Eq, Show)
+pub struct StoreError {
+    pub msg: str
+}
+
+/// One saved node position of a layout.
+@derive(Eq, Show, sql.Row)
+pub struct LayoutPoint {
+    pub key: str
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show, sql.Row)
+priv struct IxIdRow {
+    priv id: i64
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct IxFactsRow {
+    priv path: str
+    priv facts_json: str
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct IxNodeRow {
+    priv id: i64
+    priv kind: str
+    priv key: str
+    priv name: str
+    priv path: str
+    priv line: u32
+    priv col: u32
+    priv lang: str
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct IxEdgeRow {
+    priv id: i64
+    priv src: i64
+    priv dst: i64
+    priv kind: str
+    priv status: str
+    priv line: u32
+    priv col: u32
+    priv detail: str
+    priv type_only: bool
+    priv dynamic: bool
+}
+
+priv fn ix_schema_v1() -> str {
+    """
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE files(path TEXT PRIMARY KEY, lang TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, hash TEXT NOT NULL, facts_json TEXT NOT NULL, parse_ok INTEGER NOT NULL);
+    CREATE TABLE nodes(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, lang TEXT NOT NULL);
+    CREATE TABLE edges(id INTEGER PRIMARY KEY, src INTEGER NOT NULL, dst INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, detail TEXT NOT NULL, type_only INTEGER NOT NULL, dynamic INTEGER NOT NULL);
+    CREATE TABLE diagnostics(path TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, msg TEXT NOT NULL);
+    CREATE TABLE index_runs(id INTEGER PRIMARY KEY, started_ns INTEGER NOT NULL, finished_ns INTEGER, status TEXT NOT NULL, files_parsed INTEGER NOT NULL DEFAULT 0, files_reused INTEGER NOT NULL DEFAULT 0, files_removed INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE layouts(view TEXT NOT NULL, node_key TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, PRIMARY KEY(view, node_key));
+    CREATE TABLE views(name TEXT PRIMARY KEY, json TEXT NOT NULL);
+    CREATE TABLE prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE INDEX edges_src ON edges(src);
+    CREATE INDEX edges_dst ON edges(dst);
+    CREATE INDEX nodes_path ON nodes(path);
+    CREATE INDEX diagnostics_path ON diagnostics(path);
+    """
+}
+
+/// Prepares the schema (forward migrations via `sql.migrate`, idempotent). Fails `StoreError`
+/// when the database was written by a newer schema than `SCHEMA_VERSION`.
+pub fn store_open() needs { sql.Db } fails { sql.Error, StoreError } {
+    let has = sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [])?
+    if has > 0 {
+        let newest = sql.scalar_opt<i64>("SELECT max(version) FROM schema_migrations", [])?
+        let v = newest ?? 0
+        if v > SCHEMA_VERSION {
+            fail StoreError { msg: "index schema version $v is newer than supported version $SCHEMA_VERSION" }
+        }
+    }
+    let migrations = [sql.Migration { version: 1, name: "initial", up: ix_schema_v1() }]
+    let _ = sql.migrate(migrations)?
+}
+
+/// Records the start of an index run with status `running` and returns its id.
+pub fn begin_run(now_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.returning_one<IxIdRow>("INSERT INTO index_runs(started_ns, status) VALUES(?, 'running') RETURNING id", [sql.int(now_ns)])?
+    row.id
+}
+
+/// Marks run `id` finished with `status` (e.g. `ok`, `failed`, `cancelled`) and its counters.
+pub fn finish_run(id: i64, now_ns: i64, status: str, parsed: u64, reused: u64, removed: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE index_runs SET finished_ns = $now_ns, status = $status, files_parsed = $parsed, files_reused = $reused, files_removed = $removed WHERE id = $id".exec()?
+}
+
+/// Runs still marked `running`: a previous indexer crashed or was cancelled mid-run, so the
+/// caller should not trust incremental state and should rebuild in full.
+pub fn interrupted_runs() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<u64>("SELECT count(*) FROM index_runs WHERE status = 'running'", [])?
+}
+
+/// All stored file records, sorted by path.
+pub fn load_records() -> Vec<FileRecord> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileRecord>("SELECT path, lang, size, mtime_ns, hash FROM files ORDER BY path", [])?
+}
+
+/// The stored facts of every file, sorted by path. Fails `StoreError` on undecodable JSON.
+pub fn load_facts() -> Vec<bloodgraph.FileFacts> needs { sql.Db } fails { sql.Error, StoreError } {
+    let rows = sql.query_as<IxFactsRow>("SELECT path, facts_json FROM files ORDER BY path", [])?
+    let out: Vec<bloodgraph.FileFacts> = []
+    for r in rows {
+        let f = std.json.decode<bloodgraph.FileFacts>(r.facts_json) catch {
+            _ => fail StoreError { msg: "corrupt facts for ${r.path}" }
+        }
+        out.push(move f)
+    }
+    out
+}
+
+/// Saves one index run in a single write transaction: upserts `records[i]` with `facts[i]`
+/// (`parse_ok` = no diagnostics), deletes the `removed` paths, replaces the diagnostics of every
+/// saved or removed path, and replaces all nodes and edges with `g`. A failure rolls everything
+/// back. Fails `sql.Error.Usage` when `records` and `facts` differ in length.
+pub fn save_index(records: Vec<FileRecord>, facts: Vec<bloodgraph.FileFacts>, removed: Vec<str>, g: bloodgraph.Graph) needs { sql.Db } fails { sql.Error } {
+    if records.len() != facts.len() { fail sql.Error.Usage }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for p in removed {
+            let _ = tx.exec(sql"DELETE FROM files WHERE path = $p")?
+            let _ = tx.exec(sql"DELETE FROM diagnostics WHERE path = $p")?
+        }
+        for i in 0..records.len() {
+            let r = records[i]
+            let f = facts[i]
+            let json = std.json.encode(f)
+            let ok = f.diagnostics.is_empty()
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO files(path, lang, size, mtime_ns, hash, facts_json, parse_ok) VALUES(${r.path}, ${r.lang}, ${r.size}, ${r.mtime_ns}, ${r.hash}, $json, $ok)")?
+            let _ = tx.exec(sql"DELETE FROM diagnostics WHERE path = ${f.path}")?
+            for d in f.diagnostics {
+                let _ = tx.exec(sql"INSERT INTO diagnostics(path, line, col, msg) VALUES(${f.path}, ${d.loc.line}, ${d.loc.col}, ${d.msg})")?
+            }
+        }
+        let _ = tx.exec(sql"DELETE FROM edges")?
+        let _ = tx.exec(sql"DELETE FROM nodes")?
+        for n in g.nodes {
+            let _ = tx.exec(sql"INSERT INTO nodes(id, kind, key, name, path, line, col, lang) VALUES(${n.id}, ${n.kind.label()}, ${n.key}, ${n.name}, ${n.path}, ${n.loc.line}, ${n.loc.col}, ${n.lang})")?
+        }
+        for i in 0..g.edges.len() {
+            let e = g.edges[i]
+            let _ = tx.exec(sql"INSERT INTO edges(id, src, dst, kind, status, line, col, detail, type_only, dynamic) VALUES($i, ${e.from}, ${e.to}, ${e.kind.label()}, ${e.status.label()}, ${e.loc.line}, ${e.loc.col}, ${e.detail}, ${e.type_only}, ${e.dynamic})")?
+        }
+    })?
+}
+
+/// Rebuilds the saved graph: nodes and edges are re-added in id order, so ids, adjacency and
+/// key index equal what `save_index` stored. Fails `StoreError` on unknown labels or ids that
+/// do not come back dense (a corrupt or hand-edited database).
+pub fn load_graph() -> bloodgraph.Graph needs { sql.Db } fails { sql.Error, StoreError } {
+    let g = bloodgraph.Graph.new()
+    let nodes = sql.query_as<IxNodeRow>("SELECT id, kind, key, name, path, line, col, lang FROM nodes ORDER BY id", [])?
+    for n in nodes {
+        let .Some(kind) = bloodgraph.node_kind_of(n.kind) else { fail StoreError { msg: "unknown node kind ${n.kind}" } }
+        let id = g.add_node(kind, n.key, n.name, n.path)
+        if id.to_i64() != n.id { fail StoreError { msg: "node ids are not dense at ${n.id}" } }
+        g.nodes[id].loc = bloodgraph.Loc { line: n.line, col: n.col }
+        g.nodes[id].lang = n.lang.clone()
+    }
+    let edges = sql.query_as<IxEdgeRow>("SELECT id, src, dst, kind, status, line, col, detail, type_only, dynamic FROM edges ORDER BY id", [])?
+    for e in edges {
+        let .Some(kind) = bloodgraph.edge_kind_of(e.kind) else { fail StoreError { msg: "unknown edge kind ${e.kind}" } }
+        let .Some(status) = bloodgraph.resolution_of(e.status) else { fail StoreError { msg: "unknown edge status ${e.status}" } }
+        if e.id != g.edges.len().to_i64() || e.src < 0 || e.dst < 0 { fail StoreError { msg: "edge ids are not dense at ${e.id}" } }
+        let edge = bloodgraph.Edge {
+            from: e.src.to_u64(), to: e.dst.to_u64(), kind, status,
+            loc: bloodgraph.Loc { line: e.line, col: e.col }, detail: e.detail.clone(),
+            type_only: e.type_only, dynamic: e.dynamic,
+        }
+        if !g.add_edge(move edge) { fail StoreError { msg: "edge ${e.id} is invalid or duplicated" } }
+    }
+    g
+}
+
+/// Replaces the saved positions of `view` with `keys[i]` at (`xs[i]`, `ys[i]`), in one
+/// transaction. Fails `sql.Error.Usage` when the three lists differ in length.
+pub fn save_layout(view: str, keys: Vec<str>, xs: Vec<f64>, ys: Vec<f64>) needs { sql.Db } fails { sql.Error } {
+    if keys.len() != xs.len() || keys.len() != ys.len() { fail sql.Error.Usage }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM layouts WHERE view = $view")?
+        for i in 0..keys.len() {
+            let _ = tx.exec(sql"INSERT OR REPLACE INTO layouts(view, node_key, x, y) VALUES($view, ${keys[i]}, ${xs[i]}, ${ys[i]})")?
+        }
+    })?
+}
+
+/// Saved positions of `view`, sorted by node key; empty when none were saved.
+pub fn load_layout(view: str) -> Vec<LayoutPoint> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<LayoutPoint>("SELECT node_key AS key, x, y FROM layouts WHERE view = ? ORDER BY node_key", [sql.text(view)])?
+}
+
+/// Stores the JSON of a named saved view, replacing any previous one.
+pub fn save_view(name: str, json: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO views(name, json) VALUES($name, $json)".exec()?
+}
+
+/// The JSON of a saved view, if any.
+pub fn load_view(name: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT json FROM views WHERE name = ?", [sql.text(name)])?
+}
+
+/// Stores a user preference, replacing any previous value.
+pub fn save_pref(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO prefs(key, value) VALUES($key, $value)".exec()?
+}
+
+/// A stored user preference, if any.
+pub fn load_pref(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM prefs WHERE key = ?", [sql.text(key)])?
+}
+
+/// Stores an index metadata value (e.g. root, last commit), replacing any previous value.
+pub fn set_meta(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO meta(key, value) VALUES($key, $value)".exec()?
+}
+
+/// A stored index metadata value, if any.
+pub fn get_meta(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM meta WHERE key = ?", [sql.text(key)])?
+}
+
+/// Where the index database for `root` lives, always outside the analyzed repository:
+/// `<base>/<fingerprint(absolute root)>/index.db`, with `<base>` the first absolute one of
+/// `$BLOODGRAPH_HOME`, `$XDG_CACHE_HOME/bloodgraph`, `$HOME/.cache/bloodgraph`,
+/// `$LOCALAPPDATA/bloodgraph`, `/tmp/bloodgraph` whose result is not inside the root. Returns ""
+/// when every candidate is inside the root (e.g. the root is `/` or a drive root): the index is
+/// never placed inside the analyzed tree.
+/// The root is made absolute with `Fs.resolve` (symlinks resolved); if that fails it is only
+/// normalized. Nothing is created on disk.
+pub fn index_path_for(root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let abs = std.path.normalize(std.sys.Fs.resolve(root) ?? root.clone())
+    let flavor = std.path.host_flavor()
+    let bases: Vec<str> = []
+    if std.sys.Env.var("BLOODGRAPH_HOME") is .Some(h) { bases.push(h) }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { bases.push(std.path.join(x, "bloodgraph")) }
+    if std.sys.Env.var("HOME") is .Some(h) { bases.push(std.path.join(h, ".cache/bloodgraph")) }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(l) { bases.push(std.path.join(l, "bloodgraph")) }
+    bases.push("/tmp/bloodgraph")
+    let leaf = std.path.join(fingerprint(abs), "index.db")
+    for b in bases {
+        if !std.path.is_abs_in(flavor, b) { continue }
+        let p = std.path.join(std.path.normalize(b), leaf)
+        if !std.path.is_under_in(flavor, p, abs) { return p }
+    }
+    ""
+}

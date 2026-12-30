@@ -1,0 +1,995 @@
+/// Declaration scanner: turns `tokenize` output into `FileFacts` (imports, exports, symbols,
+/// calls). It parses top-level statements and class bodies; everything inside other braces
+/// (function bodies, object literals, blocks) is only walked for calls, `require("m")` and
+/// `import("m")`. Delimiters are matched once up front, so the whole scan is linear.
+///
+/// Best-effort and syntactic, by design:
+/// - Declarations nested inside function bodies or namespaces are not symbols; their calls are
+///   attributed to the enclosing top-level symbol.
+/// - Calls are `a`, `a.b.c` (also with `?.`) directly followed by `(` or `?.(`, plus TS generic
+///   calls `f<T>(x)`. Calls on call results (`a().b()` records only `a`), tagged templates and
+///   `new X` without parentheses are not recorded. A `name(...) {` or `name(...) =>` is taken
+///   as a definition, not a call; a nested method with a return type (`m(): T {`) inside a
+///   function body is mis-read as a call.
+/// - Callers: the enclosing top-level declaration name (for a variable, its initializer counts),
+///   `Class.method` inside methods and arrow-function properties, the class name for other
+///   class members, constructors and static blocks, and "" at module level.
+/// - Decorators are skipped (their arguments are not walked for calls).
+/// - Statement ends follow `;`, closing braces and a simplified automatic-semicolon rule.
+/// - `export default <expression>` creates no symbol; an anonymous default function/class is a
+///   symbol named `default`.
+/// - Overloads (and getter/setter pairs) of one top-level function or method give one symbol,
+///   located at the first declaration.
+namespace bloodgraph
+
+priv const LX_NONE: u64 = 18446744073709551615u64
+
+priv const LX_FN: u8 = 1u8
+priv const LX_CLASS: u8 = 2u8
+priv const LX_IFACE: u8 = 3u8
+priv const LX_TYPE: u8 = 4u8
+priv const LX_ENUM: u8 = 5u8
+priv const LX_NS: u8 = 6u8
+priv const LX_VAR: u8 = 7u8
+priv const LX_DECLARE: u8 = 8u8
+
+priv struct LxEx {
+    toks: Vec<Token>
+    ts: bool
+    /// For each `(` `[` `{` its matching closer and vice versa; `LX_NONE` when unbalanced.
+    mat: Vec<u64> = []
+    facts: FileFacts
+    method_keys: Set<str> = Set.new()
+}
+
+/// Extracts facts from one JS/TS file. Never fails and always terminates; lexer and parser
+/// problems (unterminated literals, unbalanced delimiters, non-literal `import(...)`) are in
+/// `FileFacts.diagnostics`. See the namespace docs for what is recognised.
+pub fn extract(path: str, lang: Lang, src: str) -> FileFacts {
+    let lr = tokenize(src, lang)
+    let facts = FileFacts { path: path.clone(), lang, diagnostics: std.mem.take(mut lr.diagnostics), lines: lr.lines }
+    let x = LxEx { toks: std.mem.take(mut lr.tokens), ts: lang == .TypeScript || lang == .Tsx, facts }
+    lx_match_delims(mut x)
+    let last = x.toks.len() - 1
+    let i: u64 = 0
+    while i < last {
+        let next = lx_top_stmt(mut x, i)
+        i = if next > i { next } else { i + 1 }
+    }
+    lx_mark_exports(mut x)
+    let f = x.facts
+    FileFacts { path: f.path.clone(), lang, imports: std.mem.take(mut f.imports), exports: std.mem.take(mut f.exports), symbols: std.mem.take(mut f.symbols), calls: std.mem.take(mut f.calls), diagnostics: std.mem.take(mut f.diagnostics), lines: f.lines }
+}
+
+// ---- token predicates -------------------------------------------------------------------
+
+priv fn lx_p(x: LxEx, i: u64, s: str) -> bool {
+    i < x.toks.len() && x.toks[i].kind == .Punct && x.toks[i].text == s
+}
+
+priv fn lx_kw(x: LxEx, i: u64, s: str) -> bool {
+    i < x.toks.len() && x.toks[i].kind == .Ident && x.toks[i].text == s
+}
+
+priv fn lx_id(x: LxEx, i: u64) -> bool { i < x.toks.len() && x.toks[i].kind == .Ident }
+
+priv fn lx_str(x: LxEx, i: u64) -> bool { i < x.toks.len() && x.toks[i].kind == .String }
+
+priv fn lx_last(x: LxEx) -> u64 { x.toks.len() - 1 }
+
+/// Index after the closer matching the opener at `i` (the Eof index when unbalanced).
+priv fn lx_after(x: LxEx, i: u64) -> u64 {
+    if x.mat[i] == LX_NONE { lx_last(x) } else { x.mat[i] + 1 }
+}
+
+priv fn lx_semi(x: LxEx, j: u64) -> u64 { if lx_p(x, j, ";") { j + 1 } else { j } }
+
+priv fn lx_diag_at(mut x: LxEx, i: u64, msg: str) {
+    x.facts.diagnostics.push(Diagnostic { loc: x.toks[i].loc, msg: msg.clone() })
+}
+
+// ---- delimiter matching -----------------------------------------------------------------
+
+priv fn lx_delim(t: str) -> u8 {
+    match t {
+        "(" | ")" => 1u8
+        "[" | "]" => 2u8
+        "{" | "}" => 3u8
+        _ => 0u8
+    }
+}
+
+priv fn lx_delim_msg(kind: u8, open: bool) -> str {
+    let what = if kind == 1u8 { "parentheses" } else if kind == 2u8 { "brackets" } else { "braces" }
+    let ch = if kind == 1u8 { if open { "(" } else { ")" } } else if kind == 2u8 { if open { "[" } else { "]" } } else if open { "{" } else { "}" }
+    if open { "unbalanced $what: '$ch' is never closed" } else { "unbalanced $what: unexpected '$ch'" }
+}
+
+/// Fills `x.mat`. A closer pops back to its nearest opener of the same kind (reporting the
+/// skipped openers as unclosed); a closer with no such opener is reported and ignored.
+priv fn lx_match_delims(mut x: LxEx) {
+    let n = x.toks.len()
+    x.mat = Vec.filled(n, LX_NONE)
+    let stack: Vec<u64> = []
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for i in 0..n {
+        if x.toks[i].kind != .Punct { continue }
+        let t = x.toks[i].text.clone()
+        let k = lx_delim(t)
+        if k == 0u8 { continue }
+        let ku = k.to_u64()
+        if t == "(" || t == "[" || t == "{" {
+            stack.push(i)
+            counts[ku] += 1
+            continue
+        }
+        if counts[ku] == 0 {
+            lx_diag_at(mut x, i, lx_delim_msg(k, false))
+            continue
+        }
+        while stack.len() > 0 {
+            let o = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let ok = lx_delim(x.toks[o].text)
+            counts[ok.to_u64()] -= 1
+            if ok == k {
+                x.mat[o] = i
+                x.mat[i] = o
+                break
+            }
+            lx_diag_at(mut x, o, lx_delim_msg(ok, true))
+        }
+    }
+    for o in stack {
+        lx_diag_at(mut x, o, lx_delim_msg(lx_delim(x.toks[o].text), true))
+    }
+}
+
+// ---- statement boundaries ---------------------------------------------------------------
+
+/// Words that continue an expression rather than start a statement.
+priv fn lx_is_infix_kw(t: str) -> bool {
+    match t {
+        "as" | "satisfies" | "in" | "instanceof" | "of" | "extends" | "implements" | "keyof" => true
+        _ => false
+    }
+}
+
+/// Words after which an expression must continue (so a line break does not end it).
+priv fn lx_is_prefix_kw(t: str) -> bool {
+    match t {
+        "typeof" | "instanceof" | "in" | "of" | "new" | "delete" | "void" | "await" | "extends" | "implements" | "as" | "satisfies" | "keyof" | "case" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn lx_stmt_start(x: LxEx, j: u64) -> bool {
+    let t = x.toks[j]
+    match t.kind {
+        .Ident => !lx_is_infix_kw(t.text)
+        .String | .Number | .Template | .TemplateHead => true
+        .Punct => t.text == "@"
+        _ => false
+    }
+}
+
+priv fn lx_value_end(x: LxEx, a: u64) -> bool {
+    let t = x.toks[a]
+    match t.kind {
+        .Ident => !lx_is_prefix_kw(t.text)
+        .Number | .String | .Template | .TemplateTail | .Regex => true
+        .Punct => t.text == ")" || t.text == "]" || t.text == "}" || t.text == "++" || t.text == "--"
+        _ => false
+    }
+}
+
+priv fn lx_is_decl_word(t: str) -> bool {
+    match t {
+        "export" | "import" | "function" | "class" | "const" | "let" | "var" | "interface" | "enum" | "declare" => true
+        _ => false
+    }
+}
+
+/// Whether a new statement starts at token `j` (simplified automatic semicolon insertion).
+priv fn lx_boundary(x: LxEx, j: u64) -> bool {
+    if j == 0 || !lx_stmt_start(x, j) { return false }
+    let a = j - 1
+    if lx_p(x, a, "}") { return true }
+    if !x.toks[j].nl_before { return false }
+    if lx_value_end(x, a) { return true }
+    // `export`/`import` never continue an expression; `>` ending a JSX element before a declaration.
+    let w = x.toks[j].text.clone()
+    if x.toks[j].kind == .Ident && (w == "export" || (w == "import" && !lx_p(x, j + 1, "(") && !lx_p(x, j + 1, "."))) {
+        return !lx_p(x, a, ".") && !lx_p(x, a, "?.")
+    }
+    lx_p(x, a, ">") && x.toks[j].kind == .Ident && lx_is_decl_word(w)
+}
+
+/// Index where the statement or expression starting at `from` ends: a `;` (or `,` when `comma`)
+/// or a closer at nesting level 0, a statement boundary, or Eof. The stop token is not consumed.
+priv fn lx_stmt_end(x: LxEx, from: u64, comma: bool) -> u64 {
+    let last = lx_last(x)
+    let j = from
+    while j < last {
+        if j > from && lx_boundary(x, j) { return j }
+        if x.toks[j].kind == .Punct {
+            let t = x.toks[j].text.clone()
+            if t == ";" || (comma && t == ",") || t == ")" || t == "]" || t == "}" { return j }
+            if t == "(" || t == "[" || t == "{" {
+                j = lx_after(x, j)
+                continue
+            }
+        }
+        j += 1
+    }
+    last
+}
+
+// ---- types and generics -----------------------------------------------------------------
+
+/// Index after a `<...>` type parameter/argument list at `j`, or `j` if there is none.
+priv fn lx_skip_angles(x: LxEx, j: u64) -> u64 {
+    if !lx_p(x, j, "<") { return j }
+    let last = lx_last(x)
+    let depth: u64 = 0
+    let k = j
+    while k < last {
+        if x.toks[k].kind == .Punct {
+            let t = x.toks[k].text.clone()
+            if t == "(" || t == "[" || t == "{" {
+                k = lx_after(x, k)
+                continue
+            }
+            if t == ";" || t == ")" || t == "]" || t == "}" { return j }
+            let opens: u64 = if t == "<" { 1 } else { 0 }
+            let closes: u64 = if t == ">" { 1 } else if t == ">>" { 2 } else if t == ">>>" { 3 } else { 0 }
+            depth += opens
+            if closes > 0 {
+                if closes >= depth { return k + 1 }
+                depth -= closes
+            }
+        }
+        k += 1
+    }
+    j
+}
+
+/// Index after a type annotation starting at `j`. It ends before a body `{`, `;`, `=`, a `,` or
+/// closer outside angle brackets, or a statement boundary. A `{` right after `:`, `|`, `&`, `<`,
+/// `,`, `(`, `[`, `=>` or `?` (or first) is an object type and is skipped.
+priv fn lx_skip_type(x: LxEx, j: u64) -> u64 {
+    let last = lx_last(x)
+    let angle: u64 = 0
+    let k = j
+    while k < last {
+        if k > j && angle == 0 && lx_boundary(x, k) { return k }
+        if x.toks[k].kind == .Punct {
+            let t = x.toks[k].text.clone()
+            if t == "{" {
+                let typ = k == j || lx_p(x, k - 1, ":") || lx_p(x, k - 1, "|") || lx_p(x, k - 1, "&") || lx_p(x, k - 1, "<") || lx_p(x, k - 1, ",") || lx_p(x, k - 1, "(") || lx_p(x, k - 1, "[") || lx_p(x, k - 1, "=>") || lx_p(x, k - 1, "?")
+                if !typ { return k }
+                k = lx_after(x, k)
+                continue
+            }
+            if t == "(" || t == "[" {
+                k = lx_after(x, k)
+                continue
+            }
+            if t == ";" || t == ")" || t == "]" || t == "}" { return k }
+            if angle == 0 && (t == "=" || t == ",") { return k }
+            if t == "<" { angle += 1 }
+            let closes: u64 = if t == ">" { 1 } else if t == ">>" { 2 } else if t == ">>>" { 3 } else { 0 }
+            angle = if closes >= angle { 0 } else { angle - closes }
+        }
+        k += 1
+    }
+    last
+}
+
+/// For a TS generic call `f<...>(`: index of the `>` closing the list starting at `a`, or
+/// `LX_NONE`. Only type-like tokens are allowed, and at most 64 of them.
+priv fn lx_generic_close(x: LxEx, a: u64) -> u64 {
+    let depth: u64 = 0
+    let k = a
+    let stop = std.num.min(a + 64, lx_last(x))
+    while k < stop {
+        let t = x.toks[k]
+        if t.kind == .Punct {
+            let s = t.text.clone()
+            if s == "<" {
+                depth += 1
+            } else if s == ">" || s == ">>" || s == ">>>" {
+                let c: u64 = if s == ">" { 1 } else if s == ">>" { 2 } else { 3 }
+                if c > depth { return LX_NONE }
+                depth -= c
+                if depth == 0 { return k }
+            } else if !(s == "," || s == "." || s == "[" || s == "]" || s == "|" || s == "&" || s == "?" || s == ":" || s == "{" || s == "}" || s == ";") {
+                return LX_NONE
+            }
+        } else if !(t.kind == .Ident || t.kind == .String || t.kind == .Number) {
+            return LX_NONE
+        }
+        k += 1
+    }
+    LX_NONE
+}
+
+/// Dotted name (`a`, `ns.Base`; `a?.b` reads as `a.b`) at `j`; returns the text and the index
+/// after it.
+priv fn lx_dotted(x: LxEx, j: u64) -> (str, u64) {
+    if !lx_id(x, j) { return ("", j) }
+    let name = x.toks[j].text.clone()
+    let k = j + 1
+    while (lx_p(x, k, ".") || lx_p(x, k, "?.")) && lx_id(x, k + 1) {
+        name.push(".")
+        name.push(x.toks[k + 1].text)
+        k += 2
+    }
+    (name, k)
+}
+
+/// Whether the expression at `k` is a function value: `function`, `async ...`, `x =>`,
+/// `(...) =>`, `(...): T =>` or `<T>(...) =>`.
+priv fn lx_is_fn_value(x: LxEx, k: u64) -> bool {
+    let j = k
+    if lx_kw(x, j, "async") && (lx_kw(x, j + 1, "function") || lx_p(x, j + 1, "(") || lx_id(x, j + 1) || lx_p(x, j + 1, "<")) { j += 1 }
+    if lx_kw(x, j, "function") { return true }
+    if lx_id(x, j) && lx_p(x, j + 1, "=>") { return true }
+    j = lx_skip_angles(x, j)
+    if !lx_p(x, j, "(") || x.mat[j] == LX_NONE { return false }
+    let m = x.mat[j] + 1
+    if lx_p(x, m, "=>") { return true }
+    if !lx_p(x, m, ":") { return false }
+    // Return type: look for `=>` before the declaration could end.
+    let last = lx_last(x)
+    let q = m + 1
+    while q < last {
+        if q > m + 1 && lx_boundary(x, q) { return false }
+        if x.toks[q].kind == .Punct {
+            let t = x.toks[q].text.clone()
+            if t == "=>" { return true }
+            if t == "(" || t == "[" || t == "{" {
+                q = lx_after(x, q)
+                continue
+            }
+            if t == ";" || t == "," || t == "=" || t == ")" || t == "]" || t == "}" { return false }
+        }
+        q += 1
+    }
+    false
+}
+
+// ---- calls ------------------------------------------------------------------------------
+
+priv fn lx_not_callee(t: str) -> bool {
+    match t {
+        "if" | "for" | "while" | "switch" | "catch" | "function" | "return" | "typeof" | "instanceof" | "void" | "delete" | "throw" | "new" | "in" | "of" | "do" | "else" | "case" | "with" | "yield" | "await" | "class" | "super" | "import" | "require" | "const" | "let" | "var" | "export" | "extends" => true
+        _ => false
+    }
+}
+
+/// Records calls, `require("m")` and `import(...)` in tokens `[from, to)`.
+priv fn lx_walk(mut x: LxEx, from: u64, to: u64, caller: str) {
+    let end = std.num.min(to, lx_last(x))
+    for j in from..end {
+        if x.toks[j].kind == .Ident { lx_call_at(mut x, j, caller) }
+    }
+}
+
+priv fn lx_call_at(mut x: LxEx, j: u64, caller: str) {
+    if j > 0 && (lx_p(x, j - 1, ".") || lx_p(x, j - 1, "?.") || lx_kw(x, j - 1, "function")) { return }
+    if j > 1 && lx_p(x, j - 1, "*") && lx_kw(x, j - 2, "function") { return }
+    let t = x.toks[j].text.clone()
+    if t == "import" {
+        if lx_p(x, j + 1, "(") { lx_dynamic_import(mut x, j) }
+        return
+    }
+    if t == "require" {
+        if lx_p(x, j + 1, "(") && lx_str(x, j + 2) && lx_p(x, j + 3, ")") {
+            x.facts.imports.push(ImportRef { spec: x.toks[j + 2].text.clone(), kind: .Require, loc: x.toks[j].loc })
+        }
+        return
+    }
+    let chain = lx_dotted(x, j)
+    let k = chain.1 - 1
+    let open = LX_NONE
+    if lx_p(x, k + 1, "(") {
+        open = k + 1
+    } else if lx_p(x, k + 1, "?.") && lx_p(x, k + 2, "(") {
+        open = k + 2
+    } else if x.ts && lx_p(x, k + 1, "<") {
+        let g = lx_generic_close(x, k + 1)
+        if g != LX_NONE && lx_p(x, g + 1, "(") { open = g + 1 }
+    }
+    if open == LX_NONE { return }
+    if k == j && lx_not_callee(t) { return }
+    let m = x.mat[open]
+    if m != LX_NONE && (lx_p(x, m + 1, "{") || lx_p(x, m + 1, "=>")) { return }
+    x.facts.calls.push(CallRef { callee: chain.0, caller: caller.clone(), loc: x.toks[j].loc })
+}
+
+priv fn lx_dynamic_import(mut x: LxEx, j: u64) {
+    let a = j + 2
+    let lit = a < x.toks.len() && (x.toks[a].kind == .String || x.toks[a].kind == .Template)
+    if lit && (lx_p(x, a + 1, ")") || lx_p(x, a + 1, ",")) {
+        x.facts.imports.push(ImportRef { spec: x.toks[a].text.clone(), kind: .Dynamic, loc: x.toks[j].loc })
+    } else {
+        lx_diag_at(mut x, j, "dynamic import with non-literal specifier")
+    }
+}
+
+// ---- top level --------------------------------------------------------------------------
+
+/// Parses one top-level statement at `i`; returns the index after it.
+priv fn lx_top_stmt(mut x: LxEx, i: u64) -> u64 {
+    if x.toks[i].kind == .Punct {
+        let t = x.toks[i].text.clone()
+        if t == ";" || t == "}" || t == ")" || t == "]" { return i + 1 }
+        if t == "@" { return lx_skip_decorator(x, i) }
+    }
+    if lx_kw(x, i, "import") && !lx_p(x, i + 1, "(") && !lx_p(x, i + 1, ".") { return lx_import(mut x, i) }
+    if lx_kw(x, i, "export") { return lx_export(mut x, i) }
+    if lx_decl_kind(x, i) != 0u8 { return lx_decl(mut x, i, false, false) }
+    lx_commonjs_export(mut x, i)
+    let e = lx_stmt_end(x, i, false)
+    lx_walk(mut x, i, e, "")
+    lx_semi(x, e)
+}
+
+/// `@name`, `@a.b`, `@name(...)`: index after the decorator.
+priv fn lx_skip_decorator(x: LxEx, i: u64) -> u64 {
+    let d = lx_dotted(x, i + 1)
+    let j = d.1
+    if j == i + 1 { return j }
+    if lx_p(x, j, "(") { return lx_after(x, j) }
+    j
+}
+
+/// `module.exports = ...`, `module.exports.name = ...`, `exports.name = ...` at statement start.
+priv fn lx_commonjs_export(mut x: LxEx, i: u64) {
+    let j = i
+    if lx_kw(x, i, "module") && lx_p(x, i + 1, ".") && lx_kw(x, i + 2, "exports") {
+        j = i + 3
+        if lx_p(x, j, "=") {
+            let local = if lx_id(x, j + 1) && (lx_p(x, j + 2, ";") || j + 2 == lx_last(x) || lx_boundary(x, j + 2)) { x.toks[j + 1].text.clone() } else { "" }
+            x.facts.exports.push(ExportRef { name: "default", local, loc: x.toks[i].loc })
+            return
+        }
+    } else if !lx_kw(x, i, "exports") {
+        return
+    } else {
+        j = i + 1
+    }
+    if lx_p(x, j, ".") && lx_id(x, j + 1) && lx_p(x, j + 2, "=") {
+        x.facts.exports.push(ExportRef { name: x.toks[j + 1].text.clone(), loc: x.toks[j + 1].loc })
+    }
+}
+
+/// Which declaration starts at `i` (`LX_FN`, ...), or 0.
+priv fn lx_decl_kind(x: LxEx, i: u64) -> u8 {
+    if !lx_id(x, i) { return 0u8 }
+    let t = x.toks[i].text.clone()
+    if t == "function" || (t == "async" && lx_kw(x, i + 1, "function") && !x.toks[i + 1].nl_before) { return LX_FN }
+    if t == "class" || (t == "abstract" && lx_kw(x, i + 1, "class")) { return LX_CLASS }
+    if t == "interface" && lx_id(x, i + 1) { return LX_IFACE }
+    if t == "type" && lx_id(x, i + 1) && (lx_p(x, i + 2, "=") || lx_p(x, i + 2, "<")) { return LX_TYPE }
+    if (t == "enum" && lx_id(x, i + 1)) || (t == "const" && lx_kw(x, i + 1, "enum")) { return LX_ENUM }
+    if (t == "namespace" || t == "module") && (lx_id(x, i + 1) || lx_str(x, i + 1)) && (lx_p(x, i + 2, "{") || lx_p(x, i + 2, ".") || lx_p(x, i + 2, ";")) { return LX_NS }
+    if t == "declare" && !lx_kw(x, i + 1, "declare") && (lx_decl_kind(x, i + 1) != 0u8 || lx_kw(x, i + 1, "global")) { return LX_DECLARE }
+    if (t == "const" || t == "let" || t == "var") && (lx_id(x, i + 1) || lx_p(x, i + 1, "{") || lx_p(x, i + 1, "[")) { return LX_VAR }
+    0u8
+}
+
+priv fn lx_decl(mut x: LxEx, i: u64, exported: bool, dflt: bool) -> u64 {
+    let k = lx_decl_kind(x, i)
+    if k == LX_DECLARE {
+        if lx_kw(x, i + 1, "global") {
+            let j = i + 2
+            if !lx_p(x, j, "{") { return j }
+            lx_walk(mut x, j + 1, lx_after(x, j), "")
+            return lx_after(x, j)
+        }
+        return lx_decl(mut x, i + 1, exported, dflt)
+    }
+    if k == LX_FN { return lx_function(mut x, i, exported, dflt) }
+    if k == LX_CLASS { return lx_class(mut x, i, exported, dflt) }
+    if k == LX_IFACE { return lx_interface(mut x, i, exported, dflt) }
+    if k == LX_TYPE {
+        lx_add_symbol(mut x, i + 1, .TypeAlias, exported, dflt)
+        return lx_semi(x, lx_stmt_end(x, i + 1, false))
+    }
+    if k == LX_ENUM {
+        let n = if lx_kw(x, i, "const") { i + 2 } else { i + 1 }
+        lx_add_symbol(mut x, n, .Enum, exported, dflt)
+        if lx_p(x, n + 1, "{") { return lx_after(x, n + 1) }
+        return n + 1
+    }
+    if k == LX_NS { return lx_namespace(mut x, i, exported) }
+    if k == LX_VAR { return lx_var(mut x, i, exported) }
+    i + 1
+}
+
+/// Pushes a top-level symbol named by token `at` (and its ExportRef when exported).
+priv fn lx_add_symbol(mut x: LxEx, at: u64, kind: SymbolKind, exported: bool, dflt: bool) {
+    let name = x.toks[at].text.clone()
+    lx_push_symbol(mut x, Symbol { name, kind, loc: x.toks[at].loc, exported, default_export: dflt })
+}
+
+priv fn lx_push_symbol(mut x: LxEx, move s: Symbol) {
+    if s.exported {
+        let local = if s.default_export && s.name != "default" { s.name.clone() } else { "" }
+        x.facts.exports.push(ExportRef { name: if s.default_export { "default" } else { s.name.clone() }, local, loc: s.loc })
+    }
+    x.facts.symbols.push(move s)
+}
+
+/// Generics, parameters, return type and body of a function or method whose name (if any) is
+/// before `j`. Calls inside are attributed to `caller`. Returns the index after it.
+priv fn lx_fn_rest(mut x: LxEx, j0: u64, caller: str) -> u64 {
+    let j = lx_skip_angles(x, j0)
+    if lx_p(x, j, "(") {
+        lx_walk(mut x, j + 1, lx_after(x, j), caller)
+        j = lx_after(x, j)
+    }
+    if lx_p(x, j, ":") { j = lx_skip_type(x, j + 1) }
+    if lx_p(x, j, "{") {
+        lx_walk(mut x, j + 1, lx_after(x, j), caller)
+        return lx_after(x, j)
+    }
+    lx_semi(x, j)
+}
+
+priv fn lx_function(mut x: LxEx, i: u64, exported: bool, dflt: bool) -> u64 {
+    let j = if lx_kw(x, i, "async") { i + 2 } else { i + 1 }
+    if lx_p(x, j, "*") { j += 1 }
+    let name = "default"
+    let at = i
+    if lx_id(x, j) {
+        name = x.toks[j].text.clone()
+        at = j
+        j += 1
+    } else if !dflt {
+        // A function expression in statement position.
+        let e = lx_stmt_end(x, i, false)
+        lx_walk(mut x, i, e, "")
+        return lx_semi(x, e)
+    }
+    // Overload signatures and the implementation share one symbol (the first declaration).
+    if x.method_keys.insert(name.clone()) {
+        lx_push_symbol(mut x, Symbol { name: name.clone(), kind: .Function, loc: x.toks[at].loc, exported, default_export: dflt })
+    }
+    lx_fn_rest(mut x, j, name)
+}
+
+priv fn lx_class(mut x: LxEx, i: u64, exported: bool, dflt: bool) -> u64 {
+    let j = if lx_kw(x, i, "abstract") { i + 2 } else { i + 1 }
+    let name = "default"
+    let at = i
+    if lx_id(x, j) && !lx_kw(x, j, "extends") && !lx_kw(x, j, "implements") {
+        name = x.toks[j].text.clone()
+        at = j
+        j += 1
+    } else if !dflt {
+        let e = lx_stmt_end(x, i, false)
+        lx_walk(mut x, i, e, "")
+        return lx_semi(x, e)
+    }
+    j = lx_skip_angles(x, j)
+    let extends: Vec<str> = []
+    let implements: Vec<str> = []
+    if lx_kw(x, j, "extends") {
+        let d = lx_dotted(x, j + 1)
+        if d.1 > j + 1 { extends.push(d.0) }
+        j = lx_skip_angles(x, d.1)
+        // `extends mixin(Base)`: the call is recorded, the callee is the extends name.
+        if lx_p(x, j, "(") {
+            lx_walk(mut x, j - 1, lx_after(x, j), name)
+            j = lx_after(x, j)
+        }
+    }
+    if lx_kw(x, j, "implements") {
+        j += 1
+        while lx_id(x, j) {
+            let d = lx_dotted(x, j)
+            implements.push(d.0)
+            j = lx_skip_angles(x, d.1)
+            if !lx_p(x, j, ",") { break }
+            j += 1
+        }
+    }
+    lx_push_symbol(mut x, Symbol { name: name.clone(), kind: .Class, loc: x.toks[at].loc, exported, default_export: dflt, extends, implements })
+    if !lx_p(x, j, "{") { return j }
+    lx_class_body(mut x, j, name)
+}
+
+priv fn lx_interface(mut x: LxEx, i: u64, exported: bool, dflt: bool) -> u64 {
+    let at = i + 1
+    let j = lx_skip_angles(x, i + 2)
+    let extends: Vec<str> = []
+    if lx_kw(x, j, "extends") {
+        j += 1
+        while lx_id(x, j) {
+            let d = lx_dotted(x, j)
+            extends.push(d.0)
+            j = lx_skip_angles(x, d.1)
+            if !lx_p(x, j, ",") { break }
+            j += 1
+        }
+    }
+    lx_push_symbol(mut x, Symbol { name: x.toks[at].text.clone(), kind: .Interface, loc: x.toks[at].loc, exported, default_export: dflt, extends })
+    // Interface members are types, not symbols, and contain no calls.
+    if lx_p(x, j, "{") { return lx_after(x, j) }
+    j
+}
+
+priv fn lx_namespace(mut x: LxEx, i: u64, exported: bool) -> u64 {
+    let at = i + 1
+    let name = ""
+    let j = i + 2
+    if lx_str(x, at) {
+        name = x.toks[at].text.clone()
+    } else {
+        let d = lx_dotted(x, at)
+        name = d.0
+        j = d.1
+    }
+    lx_push_symbol(mut x, Symbol { name: name.clone(), kind: .Namespace, loc: x.toks[at].loc, exported })
+    if !lx_p(x, j, "{") { return lx_semi(x, j) }
+    lx_walk(mut x, j + 1, lx_after(x, j), name)
+    lx_after(x, j)
+}
+
+/// `const`/`let`/`var` with one or more declarators (identifiers or destructuring patterns).
+priv fn lx_var(mut x: LxEx, i: u64, exported: bool) -> u64 {
+    let constant = lx_kw(x, i, "const")
+    let j = i + 1
+    loop {
+        let names: Vec<u64> = []
+        let single = lx_id(x, j)
+        if single {
+            names.push(j)
+            j += 1
+        } else if lx_p(x, j, "{") || lx_p(x, j, "[") {
+            if x.mat[j] == LX_NONE { return lx_last(x) }
+            lx_pattern(x, j, x.mat[j], mut names, 0)
+            j = x.mat[j] + 1
+        } else {
+            break lx_semi(x, lx_stmt_end(x, j, false))
+        }
+        if lx_p(x, j, "!") { j += 1 }
+        if lx_p(x, j, ":") { j = lx_skip_type(x, j + 1) }
+        let init = lx_p(x, j, "=")
+        let is_fn = single && init && lx_is_fn_value(x, j + 1)
+        let kind: SymbolKind = if is_fn { .Function } else if constant { .Constant } else { .Variable }
+        for n in names { lx_add_symbol(mut x, n, kind, exported, false) }
+        if init {
+            let e = lx_stmt_end(x, j + 1, true)
+            lx_walk(mut x, j + 1, e, if single { x.toks[names[0]].text.clone() } else { "" })
+            j = e
+        }
+        if lx_p(x, j, ",") {
+            j += 1
+            continue
+        }
+        break lx_semi(x, j)
+    }
+}
+
+/// Collects the identifiers bound by the destructuring pattern `[open, close]` into `out`.
+/// Patterns nested deeper than 32 levels are skipped (bounds recursion on hostile input).
+priv fn lx_pattern(x: LxEx, open: u64, close: u64, mut out: Vec<u64>, depth: u64) {
+    if depth > 32 { return }
+    let obj = lx_p(x, open, "{")
+    let j = open + 1
+    while j < close {
+        let j0 = j
+        if lx_p(x, j, ",") || lx_p(x, j, "...") {
+            j += 1
+            continue
+        }
+        if obj {
+            let key = j
+            if lx_p(x, j, "[") {
+                j = lx_after(x, j)
+            } else {
+                j += 1
+            }
+            if lx_p(x, j, ":") {
+                j = lx_pattern_target(x, j + 1, mut out, depth)
+            } else if lx_id(x, key) {
+                out.push(key)
+            }
+        } else {
+            j = lx_pattern_target(x, j, mut out, depth)
+        }
+        if lx_p(x, j, "=") { j = lx_stmt_end(x, j + 1, true) }
+        if j == j0 { j += 1 }
+    }
+}
+
+priv fn lx_pattern_target(x: LxEx, j: u64, mut out: Vec<u64>, depth: u64) -> u64 {
+    if lx_id(x, j) {
+        out.push(j)
+        return j + 1
+    }
+    if (lx_p(x, j, "{") || lx_p(x, j, "[")) && x.mat[j] != LX_NONE {
+        lx_pattern(x, j, x.mat[j], mut out, depth + 1)
+        return x.mat[j] + 1
+    }
+    j
+}
+
+// ---- classes ----------------------------------------------------------------------------
+
+priv fn lx_is_modifier(t: str) -> bool {
+    match t {
+        "static" | "async" | "get" | "set" | "public" | "private" | "protected" | "readonly" | "abstract" | "override" | "declare" | "accessor" => true
+        _ => false
+    }
+}
+
+/// Parses the class body whose `{` is at `open`; returns the index after its `}`.
+priv fn lx_class_body(mut x: LxEx, open: u64, cls: str) -> u64 {
+    let close = x.mat[open]
+    let end = if close == LX_NONE { lx_last(x) } else { close }
+    let j = open + 1
+    while j < end {
+        let n = lx_member(mut x, j, end, cls)
+        j = if n > j { n } else { j + 1 }
+    }
+    if close == LX_NONE { lx_last(x) } else { close + 1 }
+}
+
+/// One class member at `j` (before `end`, the class's `}`); returns the index after it.
+priv fn lx_member(mut x: LxEx, j: u64, end: u64, cls: str) -> u64 {
+    if lx_p(x, j, ";") { return j + 1 }
+    if lx_p(x, j, "@") { return lx_skip_decorator(x, j) }
+    if lx_kw(x, j, "static") && lx_p(x, j + 1, "{") {
+        lx_walk(mut x, j + 2, lx_after(x, j + 1), cls)
+        return lx_after(x, j + 1)
+    }
+    let k = j
+    while k + 1 < end {
+        let next_ok = !(lx_p(x, k + 1, "(") || lx_p(x, k + 1, "=") || lx_p(x, k + 1, ";") || lx_p(x, k + 1, ":") || lx_p(x, k + 1, "<") || lx_p(x, k + 1, "?") || lx_p(x, k + 1, "!") || lx_p(x, k + 1, "}") || lx_p(x, k + 1, ","))
+        if (lx_id(x, k) && lx_is_modifier(x.toks[k].text) && next_ok) || lx_p(x, k, "*") {
+            k += 1
+        } else {
+            break
+        }
+    }
+    let at = k
+    let name = ""
+    if x.toks[k].kind == .Ident || x.toks[k].kind == .String || x.toks[k].kind == .Number {
+        name = x.toks[k].text.clone()
+        k += 1
+    } else if lx_p(x, k, "[") {
+        lx_walk(mut x, k + 1, lx_after(x, k), cls)
+        k = lx_after(x, k)
+    } else {
+        let e = lx_stmt_end(x, j, false)
+        lx_walk(mut x, j, e, cls)
+        return lx_semi(x, e)
+    }
+    if lx_p(x, k, "?") || lx_p(x, k, "!") { k += 1 }
+    let named = name != "" && name != "constructor"
+    let qualified = "$cls.$name"
+    if lx_p(x, k, "(") || lx_p(x, k, "<") {
+        if named { lx_add_method(mut x, at, cls) }
+        return lx_fn_rest(mut x, k, if named { qualified } else { cls.clone() })
+    }
+    if lx_p(x, k, ":") { k = lx_skip_type(x, k + 1) }
+    if lx_p(x, k, "=") {
+        let arrow = named && lx_is_fn_value(x, k + 1)
+        if arrow { lx_add_method(mut x, at, cls) }
+        let e = lx_stmt_end(x, k + 1, false)
+        lx_walk(mut x, k + 1, e, if arrow { qualified } else { cls.clone() })
+        k = e
+    }
+    lx_semi(x, k)
+}
+
+/// Adds method `toks[at]` of class `cls` once (getter/setter pairs and overloads share a name).
+priv fn lx_add_method(mut x: LxEx, at: u64, cls: str) {
+    let name = x.toks[at].text.clone()
+    if !x.method_keys.insert("$cls.$name") { return }
+    x.facts.symbols.push(Symbol { name, kind: .Method, loc: x.toks[at].loc, parent: cls.clone() })
+}
+
+// ---- imports and exports ----------------------------------------------------------------
+
+/// `with { type: "json" }` / `assert { ... }` import attributes at `j`: index after them.
+priv fn lx_skip_attrs(x: LxEx, j: u64) -> u64 {
+    if (lx_kw(x, j, "with") || lx_kw(x, j, "assert")) && lx_p(x, j + 1, "{") { return lx_after(x, j + 1) }
+    j
+}
+
+/// One `{ a, b as c, type D }` specifier list at `open`: original names, aliases, token indices
+/// and whether every entry has the `type` modifier.
+@derive(Default)
+priv struct LxSpecs {
+    names: Vec<str> = []
+    locals: Vec<str> = []
+    at: Vec<u64> = []
+    types: Vec<bool> = []
+    all_type: bool = true
+}
+
+priv fn lx_specs(x: LxEx, open: u64) -> LxSpecs {
+    let r = LxSpecs {}
+    let close = if x.mat[open] == LX_NONE { lx_last(x) } else { x.mat[open] }
+    let k = open + 1
+    while k < close {
+        if !(lx_id(x, k) || lx_str(x, k)) {
+            k += 1
+            continue
+        }
+        let is_type = lx_kw(x, k, "type") && (lx_id(x, k + 1) || lx_str(x, k + 1)) && !lx_kw(x, k + 1, "as")
+        if is_type { k += 1 }
+        let name = x.toks[k].text.clone()
+        let at = k
+        let local = name.clone()
+        k += 1
+        if lx_kw(x, k, "as") && (lx_id(x, k + 1) || lx_str(x, k + 1)) {
+            local = x.toks[k + 1].text.clone()
+            at = k + 1
+            k += 2
+        }
+        if !is_type { r.all_type = false }
+        r.names.push(name)
+        r.locals.push(local)
+        r.at.push(at)
+        r.types.push(is_type)
+    }
+    r
+}
+
+priv fn lx_import(mut x: LxEx, i: u64) -> u64 {
+    let loc = x.toks[i].loc
+    let j = i + 1
+    if lx_str(x, j) {
+        x.facts.imports.push(ImportRef { spec: x.toks[j].text.clone(), kind: .SideEffect, loc })
+        return lx_semi(x, lx_skip_attrs(x, j + 1))
+    }
+    let type_kw = false
+    if lx_kw(x, j, "type") && (lx_p(x, j + 1, "{") || lx_p(x, j + 1, "*") || (lx_id(x, j + 1) && !(lx_kw(x, j + 1, "from") && lx_str(x, j + 2)))) {
+        type_kw = true
+        j += 1
+    }
+    let names: Vec<str> = []
+    let locals: Vec<str> = []
+    let all_type = true
+    if lx_id(x, j) && !lx_kw(x, j, "from") || (lx_kw(x, j, "from") && !lx_str(x, j + 1)) {
+        if lx_p(x, j + 1, "=") {
+            let k = j + 2
+            if lx_kw(x, k, "require") && lx_p(x, k + 1, "(") && lx_str(x, k + 2) && lx_p(x, k + 3, ")") {
+                x.facts.imports.push(ImportRef { spec: x.toks[k + 2].text.clone(), kind: .ImportEquals, names: ["*"], locals: [x.toks[j].text.clone()], type_only: type_kw, loc })
+                return lx_semi(x, k + 4)
+            }
+            // `import A = N.B` aliases a namespace member; not a module reference.
+            return lx_semi(x, lx_stmt_end(x, k, false))
+        }
+        names.push("default")
+        locals.push(x.toks[j].text.clone())
+        all_type = false
+        j += 1
+        if lx_p(x, j, ",") { j += 1 }
+    }
+    if lx_p(x, j, "*") && lx_kw(x, j + 1, "as") && lx_id(x, j + 2) {
+        names.push("*")
+        locals.push(x.toks[j + 2].text.clone())
+        all_type = false
+        j += 3
+    }
+    let named: u64 = 0
+    if lx_p(x, j, "{") {
+        let s = lx_specs(x, j)
+        named = s.names.len()
+        if !s.all_type { all_type = false }
+        for n in s.names { names.push(n.clone()) }
+        for l in s.locals { locals.push(l.clone()) }
+        j = lx_after(x, j)
+    }
+    if lx_kw(x, j, "from") { j += 1 }
+    if !lx_str(x, j) {
+        lx_diag_at(mut x, i, "malformed import declaration")
+        return lx_semi(x, lx_stmt_end(x, i + 1, false))
+    }
+    let type_only = type_kw || (named > 0 && all_type)
+    x.facts.imports.push(ImportRef { spec: x.toks[j].text.clone(), kind: .Static, names, locals, type_only, loc })
+    lx_semi(x, lx_skip_attrs(x, j + 1))
+}
+
+priv fn lx_export(mut x: LxEx, i: u64) -> u64 {
+    let loc = x.toks[i].loc
+    let j = i + 1
+    if lx_kw(x, j, "default") {
+        let k = j + 1
+        let dk = lx_decl_kind(x, k)
+        if dk == LX_FN || dk == LX_CLASS || dk == LX_IFACE { return lx_decl(mut x, k, true, true) }
+        let e = lx_stmt_end(x, k, false)
+        let local = if lx_id(x, k) && e == k + 1 { x.toks[k].text.clone() } else { "" }
+        x.facts.exports.push(ExportRef { name: "default", local, loc: x.toks[j].loc })
+        lx_walk(mut x, k, e, "")
+        return lx_semi(x, e)
+    }
+    if lx_p(x, j, "=") {
+        // TS `export = name`.
+        let e = lx_stmt_end(x, j + 1, false)
+        let local = if lx_id(x, j + 1) && e == j + 2 { x.toks[j + 1].text.clone() } else { "" }
+        x.facts.exports.push(ExportRef { name: "default", local, loc })
+        lx_walk(mut x, j + 1, e, "")
+        return lx_semi(x, e)
+    }
+    if lx_kw(x, j, "import") { return lx_import(mut x, j) }
+    if lx_kw(x, j, "as") && lx_kw(x, j + 1, "namespace") { return lx_semi(x, lx_stmt_end(x, j, false)) }
+    let type_kw = false
+    if lx_kw(x, j, "type") && (lx_p(x, j + 1, "{") || lx_p(x, j + 1, "*")) {
+        type_kw = true
+        j += 1
+    }
+    if lx_p(x, j, "*") {
+        let ns = ""
+        let k = j + 1
+        if lx_kw(x, k, "as") && (lx_id(x, k + 1) || lx_str(x, k + 1)) {
+            ns = x.toks[k + 1].text.clone()
+            k += 2
+        }
+        if lx_kw(x, k, "from") { k += 1 }
+        if !lx_str(x, k) {
+            lx_diag_at(mut x, i, "malformed export declaration")
+            return lx_semi(x, lx_stmt_end(x, j, false))
+        }
+        let spec = x.toks[k].text.clone()
+        if ns == "" {
+            x.facts.imports.push(ImportRef { spec: spec.clone(), kind: .ReExportAll, names: ["*"], type_only: type_kw, loc })
+            x.facts.exports.push(ExportRef { name: "*", from: spec, type_only: type_kw, loc })
+        } else {
+            x.facts.imports.push(ImportRef { spec: spec.clone(), kind: .ReExport, names: ["*"], locals: [ns.clone()], type_only: type_kw, loc })
+            x.facts.exports.push(ExportRef { name: ns, from: spec, type_only: type_kw, loc })
+        }
+        return lx_semi(x, lx_skip_attrs(x, k + 1))
+    }
+    if lx_p(x, j, "{") {
+        let s = lx_specs(x, j)
+        let k = lx_after(x, j)
+        let from = ""
+        if lx_kw(x, k, "from") && lx_str(x, k + 1) {
+            from = x.toks[k + 1].text.clone()
+            k = lx_skip_attrs(x, k + 2)
+        }
+        let all_type = type_kw || (s.names.len() > 0 && s.all_type)
+        for n in 0..s.names.len() {
+            let local = if s.names[n] == s.locals[n] { "" } else { s.names[n].clone() }
+            x.facts.exports.push(ExportRef { name: s.locals[n].clone(), local, from: from.clone(), type_only: type_kw || s.types[n], loc: x.toks[s.at[n]].loc })
+        }
+        if from != "" {
+            x.facts.imports.push(ImportRef { spec: from, kind: .ReExport, names: s.names, locals: s.locals, type_only: all_type, loc })
+        }
+        return lx_semi(x, k)
+    }
+    if lx_decl_kind(x, j) != 0u8 { return lx_decl(mut x, j, true, false) }
+    lx_diag_at(mut x, i, "unrecognised export statement")
+    let e = lx_stmt_end(x, j, false)
+    lx_walk(mut x, j, e, "")
+    lx_semi(x, e)
+}
+
+/// Marks symbols named by local export lists (`export { a }`, `export default a`,
+/// `module.exports = a`) as exported / default-exported.
+priv fn lx_mark_exports(mut x: LxEx) {
+    let named: Set<str> = Set.new()
+    let dflt: Set<str> = Set.new()
+    for e in x.facts.exports {
+        if e.from != "" { continue }
+        let target = if e.local != "" { e.local.clone() } else { e.name.clone() }
+        if e.name == "default" { let _ = dflt.insert(target) } else { let _ = named.insert(target) }
+    }
+    for s in mut x.facts.symbols {
+        if s.parent != "" { continue }
+        if named.contains(s.name) { s.exported = true }
+        if dflt.contains(s.name) {
+            s.exported = true
+            s.default_export = true
+        }
+    }
+}

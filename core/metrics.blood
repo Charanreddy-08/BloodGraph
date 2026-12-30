@@ -1,0 +1,164 @@
+/// Repository-level metrics computed from the graph: counts, import resolution health, file
+/// dependency cycles and depth, the most depended-on / most coupled files and per-directory stats.
+namespace bloodgraph
+
+/// A node with a score.
+@derive(Copy, Eq, Show)
+pub struct Ranked {
+    pub node: u64
+    pub value: u64
+}
+
+/// Files and cross-directory file dependency edges of one top-level directory.
+@derive(Eq, Show)
+pub struct DirStat {
+    /// Top-level directory name, "." for files at the repository root.
+    pub dir: str
+    pub files: u64
+    /// `DEP_EDGES` file->file edges from this directory to another one.
+    pub out_deps: u64
+    /// `DEP_EDGES` file->file edges from another directory into this one.
+    pub in_deps: u64
+}
+
+/// Summary metrics of a repository graph.
+@derive(Eq, Show)
+pub struct RepoMetrics {
+    /// All files seen by the scanner (passed in; the graph only holds source files).
+    pub total_files: u64
+    /// File nodes.
+    pub source_files: u64
+    /// Function/Class/Interface/TypeAlias/Method/Constant/Enum/Module nodes.
+    pub symbols: u64
+    pub edges: u64
+    /// Edges whose kind is in `DEP_EDGES`.
+    pub dep_edges: u64
+    /// External nodes.
+    pub externals: u64
+    /// `DEP_EDGES` edges with status Unresolved.
+    pub unresolved_imports: u64
+    /// `DEP_EDGES` edges with status Ambiguous.
+    pub ambiguous_imports: u64
+    /// File dependency cycles (`DEP_EDGES` between File nodes).
+    pub cycle_groups: u64
+    /// Files that belong to some cycle.
+    pub files_in_cycles: u64
+    /// Largest `dep_depth` over files.
+    pub max_depth: u64
+    /// Top 10 files by number of distinct importing files.
+    pub most_depended: Vec<Ranked>
+    /// Top 10 files by distinct importing files plus distinct imported files.
+    pub most_coupled: Vec<Ranked>
+    /// Sorted by directory name.
+    pub by_dir: Vec<DirStat>
+}
+
+/// Top-level directory of a path, "." for root-level files.
+priv fn al_top_dir(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 2 { "." } else { parts[0].clone() }
+}
+
+/// Distinct File nodes with a `DEP_EDGES` edge into (`reverse`) or out of `n`.
+priv fn al_file_degree(g: Graph, n: u64, reverse: bool) -> u64 {
+    let near = if reverse { g.sources(n, DEP_EDGES) } else { g.targets(n, DEP_EDGES) }
+    let count: u64 = 0
+    for w in near {
+        if g.nodes[w].kind == .File { count += 1 }
+    }
+    count
+}
+
+/// Non-zero entries sorted by value descending then path ascending, at most 10.
+priv fn al_top10(g: Graph, move items: Vec<Ranked>) -> Vec<Ranked> {
+    items.retain { r => r.value > 0 }
+    items.sort_by { a, b =>
+        match b.value.cmp(a.value) {
+            .Equal => g.nodes[a.node].path.cmp(g.nodes[b.node].path)
+            o => o
+        }
+    }
+    items.truncate(10)
+    items
+}
+
+/// Computes `RepoMetrics`. Fan-in/out for the rankings counts only File neighbours, so imports of
+/// externals or unresolved specifiers never make a file look coupled.
+pub fn compute_metrics(g: Graph, total_files: u64) -> RepoMetrics {
+    let files = file_nodes(g)
+    let is_file = al_member_set(g, files)
+    let symbols: u64 = 0
+    let externals: u64 = 0
+    for n in g.nodes {
+        match n.kind {
+            .Function | .Class | .Interface | .TypeAlias | .Method | .Constant | .Enum | .Module => symbols += 1
+            .External => externals += 1
+            _ => {}
+        }
+    }
+    let dep_edges: u64 = 0
+    let unresolved: u64 = 0
+    let ambiguous: u64 = 0
+    let dir_index: Map<str, u64> = Map.new()
+    let dirs: Vec<str> = []
+    for f in files {
+        let d = al_top_dir(g.nodes[f].path)
+        if !dir_index.contains(d) {
+            dir_index.insert(d.clone(), 0)
+            dirs.push(d)
+        }
+    }
+    dirs.sort()
+    for i in 0..dirs.len() { dir_index.insert(dirs[i].clone(), i) }
+    let dir_files = Vec.filled(dirs.len(), 0u64)
+    let dir_out = Vec.filled(dirs.len(), 0u64)
+    let dir_in = Vec.filled(dirs.len(), 0u64)
+    for f in files { dir_files[dir_index.lookup(al_top_dir(g.nodes[f].path)) ?? 0] += 1 }
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) == 0u32 { continue }
+        dep_edges += 1
+        if e.status == .Unresolved { unresolved += 1 }
+        if e.status == .Ambiguous { ambiguous += 1 }
+        if is_file[e.from] && is_file[e.to] {
+            let a = dir_index.lookup(al_top_dir(g.nodes[e.from].path)) ?? 0
+            let b = dir_index.lookup(al_top_dir(g.nodes[e.to].path)) ?? 0
+            if a != b {
+                dir_out[a] += 1
+                dir_in[b] += 1
+            }
+        }
+    }
+    let cyc = al_cycles_in(g, DEP_EDGES, is_file)
+    let in_cycles: u64 = 0
+    for c in cyc { in_cycles += c.len() }
+    let depth = dep_depth(g, DEP_EDGES, files)
+    let max_depth: u64 = 0
+    for f in files {
+        if depth[f] > max_depth { max_depth = depth[f] }
+    }
+    let depended: Vec<Ranked> = []
+    let coupled: Vec<Ranked> = []
+    for f in files {
+        let fin = al_file_degree(g, f, true)
+        depended.push(Ranked { node: f, value: fin })
+        coupled.push(Ranked { node: f, value: fin + al_file_degree(g, f, false) })
+    }
+    let by_dir: Vec<DirStat> = []
+    for i in 0..dirs.len() { by_dir.push(DirStat { dir: dirs[i].clone(), files: dir_files[i], out_deps: dir_out[i], in_deps: dir_in[i] }) }
+    RepoMetrics {
+        total_files
+        source_files: files.len()
+        symbols
+        edges: g.edge_count()
+        dep_edges
+        externals
+        unresolved_imports: unresolved
+        ambiguous_imports: ambiguous
+        cycle_groups: cyc.len()
+        files_in_cycles: in_cycles
+        max_depth
+        most_depended: al_top10(g, move depended)
+        most_coupled: al_top10(g, move coupled)
+        by_dir
+    }
+}

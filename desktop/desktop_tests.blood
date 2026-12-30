@@ -1,0 +1,146 @@
+namespace bloodgraph.desktop
+
+priv fn dk_t_graph() -> bloodgraph.Graph {
+    let g = bloodgraph.Graph.new()
+    let a = g.add_node(.File, "file:src/a.ts", "a.ts", "src/a.ts")
+    let b = g.add_node(.File, "file:src/lib/b.ts", "b.ts", "src/lib/b.ts")
+    let c = g.add_node(.File, "file:src/lib/c.ts", "c.ts", "src/lib/c.ts")
+    let d = g.add_node(.File, "file:src/d.ts", "d.ts", "src/d.ts")
+    let r = g.add_node(.External, "ext:react", "react", "")
+    let _ = g.add_node(.Function, "sym:src/a.ts#main", "main", "src/a.ts")
+    let _ = g.add_edge(bloodgraph.Edge { from: a, to: b, kind: .Imports })
+    let _ = g.add_edge(bloodgraph.Edge { from: b, to: c, kind: .Imports })
+    let _ = g.add_edge(bloodgraph.Edge { from: c, to: b, kind: .Imports })
+    let _ = g.add_edge(bloodgraph.Edge { from: a, to: r, kind: .Imports, status: .External })
+    let _ = g.add_edge(bloodgraph.Edge { from: d, to: a, kind: .Imports })
+    g
+}
+
+priv fn dk_t_state() -> State {
+    let s = new_state("repo")
+    set_graph(mut s, dk_t_graph(), 5)
+    s
+}
+
+/// Test reducer: the pure messages only (host messages need a repository).
+priv fn dk_t_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = reduce(mut s, msg)
+    move cmds
+}
+
+test "set_graph shows files and externals, marks cycle edges, computes metrics" {
+    let s = dk_t_state()
+    assert s.vis.len() == 5
+    assert s.vedges.len() == 5
+    let cyc: u64 = 0
+    for e in s.vedges { if e.cyc { cyc += 1 } }
+    assert cyc == 2
+    assert s.metrics is .Some(m) && m.cycle_groups == 1 && m.externals == 1
+    assert s.files == ["src/a.ts", "src/d.ts", "src/lib/b.ts", "src/lib/c.ts"]
+}
+
+test "filters hide externals" {
+    let s = dk_t_state()
+    assert reduce(mut s, Msg.ToggleExt)
+    assert s.vis.len() == 4
+    assert s.vedges.len() == 4
+}
+
+test "focus keeps the selected node's neighbourhood by direction and depth" {
+    let s = dk_t_state()
+    let a = s.graph.file("src/a.ts") ?? 0
+    assert reduce(mut s, Msg.Select { id: a, gen: s.gen })
+    assert reduce(mut s, Msg.ToggleFocus)
+    // depth 1, both: a, b (dep), react (dep), d (dependent)
+    assert s.vis.len() == 4
+    assert reduce(mut s, Msg.SetDir(.Deps))
+    assert s.vis.len() == 3
+    assert reduce(mut s, Msg.Depth(1))
+    assert s.vis.len() == 4
+    assert reduce(mut s, Msg.SetDir(.Dependents))
+    assert s.vis.len() == 2
+}
+
+test "selecting a symbol selects its file; fit puts every node inside the canvas" {
+    let s = dk_t_state()
+    let sym = s.graph.find("sym:src/a.ts#main") ?? 0
+    assert reduce(mut s, Msg.Select { id: sym, gen: s.gen })
+    assert s.selected == (s.graph.file("src/a.ts") ?? 0).to_i64()
+    for i in 0..s.pos.len() {
+        let x = s.ox + s.pos[i].x * s.zoom
+        let y = s.oy + s.pos[i].y * s.zoom
+        assert x >= 0.0 && y >= 0.0
+        assert x + s.sizes[i].w * s.zoom <= s.cw && y + s.sizes[i].h * s.zoom <= s.ch
+    }
+}
+
+test "pointer down on a node selects it, drag moves it, empty click clears" {
+    let s = dk_t_state()
+    let p = s.pos[0]
+    let x = s.ox + (p.x + 5.0) * s.zoom
+    let y = s.oy + (p.y + 5.0) * s.zoom
+    assert reduce(mut s, Msg.Down { x, y, w: s.cw, h: s.ch })
+    assert s.selected == s.vis[0].to_i64()
+    assert reduce(mut s, Msg.Move { x: x + 10.0, y })
+    assert reduce(mut s, Msg.Up)
+    assert s.pos[0].x > p.x
+    assert reduce(mut s, Msg.Down { x: -50.0, y: -50.0, w: 0.0, h: 0.0 })
+    assert reduce(mut s, Msg.Up)
+    assert s.selected == -1
+}
+
+test "explorer collapses directories" {
+    let s = dk_t_state()
+    assert explorer_rows(s).len() == 6
+    assert reduce(mut s, Msg.ToggleDir("src/lib"))
+    let rows = explorer_rows(s)
+    assert rows.len() == 4
+    assert rows[3].dir && !rows[3].open
+}
+
+test "search finds files and the inspector lists neighbours" {
+    let s = dk_t_state()
+    assert reduce(mut s, Msg.Query("b.ts"))
+    assert !s.hits.is_empty() && s.hits[0].label == "src/lib/b.ts"
+    let a = s.graph.file("src/a.ts") ?? 0
+    let (deps, users) = neighbours(s.graph, a)
+    assert deps.len() == 2 && users.len() == 1
+}
+
+test "argv keeps the repository and skips the headless flags" {
+    let a = parse_args(["--headless-render", "out.png", "repo", "--frames", "3", "--view", "dashboard", "--select", "src/a.ts"])
+    assert a.root == "repo" && a.headless && a.tab == .Dashboard && a.select == "src/a.ts"
+}
+
+test "headless scene renders the graph and routes a click" {
+    let s = dk_t_state()
+    let w = ui.Scene.open<Msg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert sh.strokes > 0
+    let gr = w.rect_of(ui.key("root").child("main").child("center").child("graph")).unwrap_or(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
+    assert gr.w > 0.0
+    let p = s.pos[1]
+    w.input_with(mut s, .Down { x: gr.x + s.ox + (p.x + 5.0) * s.zoom, y: gr.y + s.oy + (p.y + 5.0) * s.zoom }, draw, dk_t_on)
+    assert s.selected == s.vis[1].to_i64()
+}
+
+test "focus mode selects on release, stale selects are dropped, fit uses the given canvas" {
+    let s = dk_t_state()
+    assert reduce(mut s, Msg.ToggleFocus)
+    let p = s.pos[0]
+    let x = s.ox + (p.x + 5.0) * s.zoom
+    let y = s.oy + (p.y + 5.0) * s.zoom
+    let before = s.selected
+    assert reduce(mut s, Msg.Down { x, y, w: s.cw, h: s.ch })
+    assert s.selected == before
+    let target = s.vis[0].to_i64()
+    assert reduce(mut s, Msg.Up)
+    assert s.selected == target
+    // A Select drawn from an older graph generation is ignored.
+    let other: u64 = if target == 0 { 1 } else { 0 }
+    assert reduce(mut s, Msg.Select { id: other, gen: s.gen + 1 })
+    assert s.selected == target
+    assert reduce(mut s, Msg.Fit { w: 2000.0, h: 1500.0 })
+    assert s.cw == 2000.0 && s.ch == 1500.0
+}

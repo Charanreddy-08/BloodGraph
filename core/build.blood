@@ -1,0 +1,258 @@
+/// Graph construction: turns per-file `FileFacts` plus a `ResolverConfig` into a `Graph` of
+/// repository, directory, file, symbol, external and unresolved nodes.
+///
+/// Deterministic: files are processed in path order, so the same inputs (with unique paths) in
+/// any order give identical node and edge lists.
+///
+/// Limitations: calls are best-effort and syntactic. Only callees whose first segment is a
+/// same-file top-level function/class or an import binding of a repository file get an edge;
+/// calls on externals, globals, `this` or object methods get none. Imported names are followed
+/// through `export { .. } from` and `export * from` chains (up to 8 hops); an imported name that
+/// still cannot be found falls back to the target file node (calls) or an Unresolved node
+/// (extends/implements). Type arguments in heritage names (`Repo<T>`) are ignored.
+/// Imports of the same spec from one file share one edge (Graph dedupes on from/to/kind/detail);
+/// it keeps the first import's loc and is type-only/dynamic only if every such import is.
+/// Duplicate FileFacts paths: which duplicate survives depends on the sort, so feed unique paths.
+namespace bloodgraph
+
+/// What a local import binding refers to.
+priv struct RsBinding {
+    status: Resolution
+    /// Repo-relative file for Resolved/Ambiguous, package name for External.
+    target: str
+    /// Name as exported by the target: `default`, `*` (namespace) or the name.
+    name: str
+}
+
+/// JS/TS globals that `extends`/`implements` may name without importing.
+const RS_GLOBALS: Vec<str> = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "Array", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "PromiseLike", "Object", "Function", "Date", "RegExp", "Number", "String", "Boolean", "Symbol", "BigInt", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "EventTarget", "Event", "CustomEvent", "Node", "Element", "HTMLElement", "Iterable", "Iterator", "AsyncIterable", "AsyncIterator", "ArrayLike", "Record", "Partial", "Readonly", "ReadableStream", "WritableStream", "TransformStream", "AbortController", "URL", "URLSearchParams", "Headers", "Request", "Response"]
+
+/// Builds the graph for repository `repo` from `files` (any order) resolved with `cfg`.
+/// Every import yields an edge (to a file, External or Unresolved node); the result always has
+/// `g.problems().is_empty()`.
+pub fn build_graph(repo: str, files: Vec<FileFacts>, cfg: ResolverConfig) -> Graph {
+    let order: Vec<u64> = [i for i in 0..files.len()]
+    order.sort_by { a, b => files[a].path.cmp(files[b].path) }
+    let facts: Map<str, u64> = Map.new()
+    let sorted: Vec<u64> = []
+    for i in order {
+        if facts.contains(files[i].path) { continue }
+        facts.insert(files[i].path.clone(), i)
+        sorted.push(i)
+    }
+    let g = Graph.new()
+    let root = g.add_node(.Repository, "repo:$repo", repo, "")
+    for i in sorted { rs_add_symbols(mut g, root, files[i]) }
+    for i in sorted { rs_add_imports(mut g, root, cfg, files[i]) }
+    for i in sorted { rs_add_refs(mut g, cfg, files, facts, files[i]) }
+    g
+}
+
+priv fn rs_edge(mut g: Graph, move e: Edge) {
+    let _ = g.add_edge(move e)
+}
+
+/// File node for `path`, creating it and its directory chain (with Contains edges) if missing.
+priv fn rs_file_node(mut g: Graph, root: u64, path: str, lang: str) -> u64 {
+    if g.file(path) is .Some(id) { return id }
+    let segs = path.split("/")
+    let parent = root
+    let dir: str = ""
+    for k in 0..segs.len() - 1 {
+        dir = join_path(dir, segs[k])
+        let d = g.add_node(.Directory, "dir:$dir", segs[k], dir)
+        rs_edge(mut g, Edge { from: parent, to: d, kind: .Contains })
+        parent = d
+    }
+    let id = g.add_node(.File, "file:$path", segs[segs.len() - 1], path)
+    g.nodes[id].lang = lang.clone()
+    rs_edge(mut g, Edge { from: parent, to: id, kind: .Contains })
+    id
+}
+
+priv fn rs_lang_label(path: str) -> str {
+    match lang_for_path(path) {
+        .Some(l) => l.label(),
+        .None => "",
+    }
+}
+
+priv fn rs_node_kind(k: SymbolKind) -> NodeKind {
+    match k {
+        .Function => .Function
+        .Class => .Class
+        .Interface => .Interface
+        .TypeAlias => .TypeAlias
+        .Enum => .Enum
+        .Method => .Method
+        .Constant | .Variable => .Constant
+        .Namespace => .Module
+    }
+}
+
+priv fn rs_sym_key(path: str, s: Symbol) -> str {
+    if s.parent.is_empty() { "sym:$path#${s.name}" } else { "sym:$path#${s.parent}.${s.name}" }
+}
+
+/// File node, symbol nodes with Contains edges, and Exports edges for exported symbols.
+priv fn rs_add_symbols(mut g: Graph, root: u64, f: FileFacts) {
+    let file = rs_file_node(mut g, root, f.path, f.lang.label())
+    // Top-level declarations first so methods can hang off their class.
+    for pass in 0..2 {
+        for s in f.symbols {
+            if s.parent.is_empty() != (pass == 0) { continue }
+            let before = g.nodes.len()
+            let kind = if s.parent.is_empty() { rs_node_kind(s.kind) } else { NodeKind.Method }
+            let id = g.add_node(kind, rs_sym_key(f.path, s), s.name, f.path)
+            if id == before { g.nodes[id].loc = s.loc }
+            let owner = if s.parent.is_empty() { file } else { g.find("sym:${f.path}#${s.parent}") ?? file }
+            rs_edge(mut g, Edge { from: owner, to: id, kind: .Contains, loc: s.loc })
+            if (s.exported || s.default_export) && s.parent.is_empty() {
+                let name = if s.default_export { "default" } else { s.name.clone() }
+                rs_edge(mut g, Edge { from: file, to: id, kind: .Exports, loc: s.loc, detail: name })
+            }
+        }
+    }
+    // `export { a as b }` / `export default a` of a local declaration.
+    for e in f.exports {
+        if !e.from.is_empty() || e.name == "*" { continue }
+        let local = if e.local.is_empty() { e.name.clone() } else { e.local.clone() }
+        if g.find("sym:${f.path}#$local") is .Some(id) {
+            rs_edge(mut g, Edge { from: file, to: id, kind: .Exports, loc: e.loc, detail: e.name.clone(), type_only: e.type_only })
+        }
+    }
+}
+
+/// One edge per import: to a repository file, an External node or an Unresolved node.
+priv fn rs_add_imports(mut g: Graph, root: u64, cfg: ResolverConfig, f: FileFacts) {
+    let file = g.file(f.path) ?? root
+    for imp in f.imports {
+        let r = resolve(cfg, f.path, imp.spec)
+        let to = match r.status {
+            .Resolved | .Ambiguous => rs_file_node(mut g, root, r.target, rs_lang_label(r.target))
+            .External => g.add_node(.External, "ext:${r.target}", r.target, "")
+            .Unresolved => g.add_node(.Unresolved, "unresolved:${f.path}|${imp.spec}", imp.spec, "")
+        }
+        let kind = if imp.kind == .ReExport || imp.kind == .ReExportAll { EdgeKind.Exports } else { EdgeKind.Imports }
+        let dynamic = imp.kind == .Dynamic
+        if !g.add_edge(Edge { from: file, to, kind, status: r.status, loc: imp.loc, detail: imp.spec.clone(), type_only: imp.type_only, dynamic }) {
+            rs_merge_import(mut g, file, to, kind, imp.spec, imp.type_only, dynamic)
+        }
+    }
+}
+
+/// Graph.add_edge collapses imports of the same spec from one file into the first edge. Keep
+/// that edge honest: it is type-only/dynamic only if every collapsed import is.
+priv fn rs_merge_import(mut g: Graph, from: u64, to: u64, kind: EdgeKind, spec: str, type_only: bool, dynamic: bool) {
+    for eid in g.out_edges[from] {
+        if g.edges[eid].to == to && g.edges[eid].kind == kind && g.edges[eid].detail == spec {
+            if !type_only { g.edges[eid].type_only = false }
+            if !dynamic { g.edges[eid].dynamic = false }
+        }
+    }
+}
+
+/// Extends/Implements and Calls edges; needs every file's symbols in place.
+priv fn rs_add_refs(mut g: Graph, cfg: ResolverConfig, files: Vec<FileFacts>, facts: Map<str, u64>, f: FileFacts) {
+    let file = g.file(f.path) ?? 0
+    let binds: Map<str, RsBinding> = Map.new()
+    for imp in f.imports {
+        if imp.kind == .ReExport || imp.kind == .ReExportAll || imp.kind == .SideEffect { continue }
+        let r = resolve(cfg, f.path, imp.spec)
+        for k in 0..imp.locals.len() {
+            let .Some(name) = imp.names.get_cloned(k) else { continue }
+            if binds.contains(imp.locals[k]) { continue }
+            binds.insert(imp.locals[k].clone(), RsBinding { status: r.status, target: r.target.clone(), name })
+        }
+    }
+    for s in f.symbols {
+        let .Some(from) = g.find(rs_sym_key(f.path, s)) else { continue }
+        for n in s.extends { rs_heritage(mut g, cfg, files, facts, binds, f.path, from, n, .Extends, s.loc) }
+        for n in s.implements { rs_heritage(mut g, cfg, files, facts, binds, f.path, from, n, .Implements, s.loc) }
+    }
+    for c in f.calls {
+        let parts = c.callee.split(".")
+        let x = parts[0].clone()
+        let from = if c.caller.is_empty() { file } else { g.find("sym:${f.path}#${c.caller}") ?? file }
+        let to: Option<u64> = .None
+        if g.find("sym:${f.path}#$x") is .Some(id) {
+            if g.nodes[id].kind == .Function || g.nodes[id].kind == .Class { to = .Some(id) }
+        } else if binds.lookup(x) is .Some(b) {
+            if b.status == .Resolved || b.status == .Ambiguous {
+                let want = if b.name == "*" { parts.get_cloned(1) ?? "" } else { b.name.clone() }
+                let fallback = g.file(b.target) ?? file
+                let seen: Set<str> = Set.new()
+                to = .Some(rs_find_export(g, cfg, files, facts, b.target, want, 0, mut seen) ?? fallback)
+            }
+        }
+        if to is .Some(t) { rs_edge(mut g, Edge { from, to: t, kind: .Calls, loc: c.loc, detail: c.callee.clone() }) }
+    }
+}
+
+/// One extends/implements edge from symbol node `from` for heritage name `name`.
+priv fn rs_heritage(mut g: Graph, cfg: ResolverConfig, files: Vec<FileFacts>, facts: Map<str, u64>, binds: Map<str, RsBinding>, path: str, from: u64, name: str, kind: EdgeKind, loc: Loc) {
+    let lt = name.find("<") ?? name.len()
+    let clean = rs_cut(name, 0, lt).trim()
+    let parts = clean.split(".")
+    let status: Resolution = .Unresolved
+    let to: Option<u64> = .None
+    if parts.len() == 1 && g.find("sym:$path#$clean") is .Some(id) {
+        status = .Resolved
+        to = .Some(id)
+    } else if binds.lookup(parts[0]) is .Some(b) {
+        if b.status == .Resolved || b.status == .Ambiguous {
+            let want = if parts.len() == 1 { b.name.clone() } else if parts.len() == 2 && b.name == "*" { parts[1].clone() } else { "" }
+            let seen: Set<str> = Set.new()
+            if rs_find_export(g, cfg, files, facts, b.target, want, 0, mut seen) is .Some(id) {
+                status = .Resolved
+                to = .Some(id)
+            }
+        } else if b.status == .External {
+            status = .External
+            to = .Some(g.add_node(.External, "ext:${b.target}", b.target, ""))
+        }
+    } else if parts.len() == 1 && RS_GLOBALS.contains(clean) {
+        status = .External
+        to = .Some(g.add_node(.External, "ext:builtin:$clean", clean, ""))
+    }
+    let target = to ?? g.add_node(.Unresolved, "unresolved:$path|$clean", clean, "")
+    rs_edge(mut g, Edge { from, to: target, kind, status, loc, detail: name.clone() })
+}
+
+/// Symbol node that file `path` exports as `name`, following local aliases and re-export
+/// chains (at most 8 hops). `.None` when the file has no facts or the name is not found.
+/// `seen` holds the (file, name) pairs already searched in this lookup, so cyclic or
+/// diamond-shaped `export *` barrels are visited once each instead of exponentially often.
+priv fn rs_find_export(g: Graph, cfg: ResolverConfig, files: Vec<FileFacts>, facts: Map<str, u64>, path: str, name: str, depth: u64, mut seen: Set<str>) -> Option<u64> {
+    if depth > 8 || name.is_empty() || name == "*" { return .None }
+    if !seen.insert("$path|$name") { return .None }
+    let .Some(fi) = facts.lookup(path) else { return .None }
+    let f = files[fi]
+    if name == "default" {
+        for s in f.symbols {
+            if s.default_export && s.parent.is_empty() { return g.find(rs_sym_key(path, s)) }
+        }
+    }
+    for e in f.exports {
+        if e.name == name && e.from.is_empty() && !e.local.is_empty() {
+            if g.find("sym:$path#${e.local}") is .Some(id) { return .Some(id) }
+        }
+    }
+    if name != "default" {
+        if g.find("sym:$path#$name") is .Some(id) { return .Some(id) }
+    }
+    for imp in f.imports {
+        let all = imp.kind == .ReExportAll && name != "default"
+        if imp.kind != .ReExport && !all { continue }
+        let want: str = if all { name.clone() } else { "" }
+        for k in 0..imp.names.len() {
+            let exported = imp.locals.get_cloned(k) ?? imp.names[k].clone()
+            if exported == name { want = imp.names[k].clone() }
+        }
+        if want.is_empty() { continue }
+        let r = resolve(cfg, path, imp.spec)
+        if r.status != .Resolved && r.status != .Ambiguous { continue }
+        if rs_find_export(g, cfg, files, facts, r.target, want, depth + 1, mut seen) is .Some(id) { return .Some(id) }
+    }
+    .None
+}

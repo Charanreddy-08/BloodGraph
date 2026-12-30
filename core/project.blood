@@ -1,0 +1,230 @@
+/// Project configuration parsing: `tsconfig.json` (JSONC) and `package.json`. Both parsers never
+/// fail; problems are reported in an `errors` list and the rest of the file is still used.
+///
+/// Limitations: `extends` is reported, not followed (the caller loads the parent config and
+/// merges); only the first entry of an `extends` array is kept; `references`/`rootDirs` are
+/// ignored; workspace globs are returned as written (joined to the package dir), not expanded.
+namespace bloodgraph
+
+/// The resolution-relevant part of a tsconfig.
+@derive(Eq, Show)
+pub struct TsConfig {
+    /// Repo-relative `compilerOptions.baseUrl`.
+    pub base_url: Option<str> = .None
+    /// `compilerOptions.paths` with repo-relative targets, in file order.
+    pub aliases: Vec<PathAlias> = []
+    /// `extends` as written for packages; repo-relative when it starts with `.`; "" if absent.
+    pub extends: str = ""
+    pub errors: Vec<str> = []
+}
+
+/// The resolution-relevant part of a package.json.
+@derive(Eq, Show)
+pub struct PackageJson {
+    pub name: str = ""
+    /// Repo-relative entry files in priority order: `exports["."]`, `types`/`typings`, `module`, `main`.
+    pub entries: Vec<str> = []
+    /// Workspace globs (repo-relative), from `workspaces` or `workspaces.packages`.
+    pub workspaces: Vec<str> = []
+    /// Keys of dependencies, devDependencies, peerDependencies and optionalDependencies, sorted unique.
+    pub deps: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+/// Parses tsconfig JSONC text found in directory `config_dir` (repo-relative). Comments and
+/// trailing commas are accepted. `paths` targets are relative to baseUrl when set, else to
+/// `config_dir` (TypeScript >= 4.1).
+pub fn parse_tsconfig(text: str, config_dir: str) -> TsConfig {
+    let out = TsConfig {}
+    let .Some(root) = rs_parse_jsonc(text, mut out.errors) else { return out }
+    if root.get_view("extends") is .Some(ext) {
+        let first = match ext.at_view(0) { .Some(e) => e.as_str(), .None => ext.as_str() }
+        if first is .Some(e) {
+            out.extends = if e.starts_with(".") { rs_repo_path(config_dir, e, "extends", mut out.errors) ?? "" } else { e }
+        } else {
+            out.errors.push("extends: expected a string")
+        }
+    }
+    let .Some(opts) = root.get_view("compilerOptions") else { return out }
+    if opts.get_view("baseUrl") is .Some(b) {
+        if b.as_str() is .Some(s) {
+            out.base_url = rs_repo_path(config_dir, s, "baseUrl", mut out.errors)
+        } else {
+            out.errors.push("baseUrl: expected a string")
+        }
+    }
+    let .Some(paths) = opts.get_view("paths") else { return out }
+    let target_dir = out.base_url ?? config_dir.clone()
+    match paths {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let alias = PathAlias { pattern: keys.get(i).clone() }
+                let list = values.get(i)
+                if !list.is_array() { out.errors.push("paths[${keys.get(i)}]: expected an array") }
+                for j in 0..list.len() {
+                    let .Some(t) = list.at_view(j) else { continue }
+                    let .Some(s) = t.as_str() else {
+                        out.errors.push("paths[${keys.get(i)}]: expected string targets")
+                        continue
+                    }
+                    if rs_repo_path(target_dir, s, "paths", mut out.errors) is .Some(p) { alias.targets.push(p) }
+                }
+                out.aliases.push(alias)
+            }
+        }
+        _ => out.errors.push("paths: expected an object")
+    }
+    out
+}
+
+/// Parses package.json text found in directory `dir` (repo-relative). Comments and trailing
+/// commas are tolerated too. `exports` conditions are tried in the order types, import,
+/// require, default, then any other condition in file order (nested objects and arrays are
+/// followed best-effort); subpath exports other than "." are ignored.
+pub fn parse_package_json(text: str, dir: str) -> PackageJson {
+    let out = PackageJson {}
+    let .Some(root) = rs_parse_jsonc(text, mut out.errors) else { return out }
+    if root.get_view("name") is .Some(n) { out.name = n.as_str() ?? "" }
+    let raw: Vec<str> = []
+    if root.get_view("exports") is .Some(ex) {
+        let main_export = match ex.get_view(".") { .Some(d) => d, .None => ex }
+        if !rs_is_subpath_map(main_export) { rs_export_targets(main_export, mut raw, 0) }
+    }
+    for k in ["types", "typings", "module", "main"] {
+        if root.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) { raw.push(s) }
+        }
+    }
+    for r in raw {
+        let .Some(p) = rs_repo_path(dir, r, "entry", mut out.errors) else { continue }
+        if !out.entries.contains(p) { out.entries.push(p) }
+    }
+    if root.get_view("workspaces") is .Some(ws) {
+        let list = match ws.get_view("packages") { .Some(p) => p, .None => ws }
+        if !list.is_array() { out.errors.push("workspaces: expected an array or {packages: [...]}") }
+        for i in 0..list.len() {
+            let .Some(w) = list.at_view(i) else { continue }
+            let .Some(s) = w.as_str() else { continue }
+            if rs_repo_path(dir, s, "workspaces", mut out.errors) is .Some(p) { out.workspaces.push(p) }
+        }
+    }
+    for k in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        let .Some(d) = root.get_view(k) else { continue }
+        match d {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() { out.deps.push(keys.get(i).clone()) }
+            }
+            _ => out.errors.push("$k: expected an object")
+        }
+    }
+    out.deps.sort()
+    out.deps.dedup()
+    out
+}
+
+/// An `exports` object whose keys are all subpaths (`./x`) rather than conditions.
+priv fn rs_is_subpath_map(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() > 0 && keys.get(0).starts_with("."),
+        _ => false,
+    }
+}
+
+priv fn rs_export_targets(v: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > 8 { return }
+    match v {
+        .Str { value } => out.push(value.clone()),
+        .List { items } => {
+            for i in 0..items.len() { rs_export_targets(items.get(i), mut out, depth + 1) }
+        }
+        .Object { keys, values } => {
+            for want in ["types", "import", "require", "default"] {
+                if v.get_view(want) is .Some(c) { rs_export_targets(c, mut out, depth + 1) }
+            }
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "types" || k == "import" || k == "require" || k == "default" || k.starts_with(".") { continue }
+                rs_export_targets(values.get(i), mut out, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalized repo-relative path for `rel` written in a file in `dir`; records an error when it
+/// escapes the repository root.
+priv fn rs_repo_path(dir: str, rel: str, what: str, mut errors: Vec<str>) -> Option<str> {
+    let p = normalize_path(join_path(dir, rel))
+    if p.is_none() { errors.push("$what: '$rel' escapes the repository root") }
+    p
+}
+
+/// Strips JSONC comments and trailing commas, then parses; records an error and returns `.None`
+/// for invalid JSON or a non-object root.
+priv fn rs_parse_jsonc(text: str, mut errors: Vec<str>) -> Option<std.json.Value> {
+    let clean = rs_strip_jsonc(text)
+    let v = std.json.Value.parse_bytes(clean.view_of()) catch {
+        e => {
+            errors.push("invalid JSON: ${e.format()}")
+            return .None
+        }
+    }
+    if !v.is_object() {
+        errors.push("expected a JSON object at the top level")
+        return .None
+    }
+    .Some(v)
+}
+
+/// Removes `//` and `/* */` comments outside strings, and commas directly followed (after
+/// whitespace/comments) by `}` or `]`. Line breaks inside block comments are kept.
+priv fn rs_strip_jsonc(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    let pending_comma = false
+    while i < n {
+        let c = text.byte(i)
+        if in_str {
+            b.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                b.push_byte(text.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i < n && !(text.byte(i) == '*' && i + 1 < n && text.byte(i + 1) == '/') {
+                if text.byte(i) == '\n' { b.push_byte('\n') }
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            b.push_byte(c)
+            i += 1
+            continue
+        }
+        if pending_comma && c != '}' && c != ']' { b.push_byte(',') }
+        pending_comma = false
+        if c == ',' {
+            pending_comma = true
+        } else {
+            b.push_byte(c)
+            if c == '"' { in_str = true }
+        }
+        i += 1
+    }
+    if pending_comma { b.push_byte(',') }
+    b
+}

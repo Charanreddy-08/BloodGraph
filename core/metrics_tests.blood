@@ -1,0 +1,106 @@
+namespace bloodgraph
+
+priv fn al_t_file(mut g: Graph, path: str) -> u64 {
+    g.add_node(.File, "file:$path", path, path)
+}
+
+priv fn al_t_dep(mut g: Graph, from: u64, to: u64, kind: EdgeKind, status: Resolution, spec: str, line: u32) {
+    let _ = g.add_edge(Edge { from, to, kind, status, detail: spec.clone(), loc: Loc { line, col: 1u32 } })
+}
+
+/// Hand-built mini repository:
+/// index.ts -> src/a.ts <-> src/b.ts; a -> lib/c.ts -> (re-export) lib/d.ts; b -> d; b -> c (ambiguous);
+/// a, c -> react (external); d -> ./missing (unresolved); plus contains/symbol/call edges.
+priv fn al_t_repo() -> Graph {
+    let g = Graph.new()
+    let repo = g.add_node(.Repository, "repo:", "demo", "")
+    let src = g.add_node(.Directory, "dir:src", "src", "src")
+    let lib = g.add_node(.Directory, "dir:lib", "lib", "lib")
+    let index = al_t_file(mut g, "index.ts")
+    let a = al_t_file(mut g, "src/a.ts")
+    let b = al_t_file(mut g, "src/b.ts")
+    let c = al_t_file(mut g, "lib/c.ts")
+    let d = al_t_file(mut g, "lib/d.ts")
+    let react = g.add_node(.External, "ext:react", "react", "")
+    let missing = g.add_node(.Unresolved, "unresolved:lib/d.ts|./missing", "./missing", "")
+    let fa = g.add_node(.Function, "sym:src/a.ts#A", "A", "src/a.ts")
+    let cc = g.add_node(.Class, "sym:lib/c.ts#C", "C", "lib/c.ts")
+    let cm = g.add_node(.Method, "sym:lib/c.ts#C.m", "m", "lib/c.ts")
+    for e in [(repo, src), (repo, lib), (repo, index), (src, a), (src, b), (lib, c), (lib, d), (a, fa), (c, cc), (cc, cm)] {
+        al_t_dep(mut g, e.0, e.1, .Contains, .Resolved, "", 0u32)
+    }
+    al_t_dep(mut g, index, a, .Imports, .Resolved, "./src/a", 1u32)
+    al_t_dep(mut g, a, b, .Imports, .Resolved, "./b", 1u32)
+    al_t_dep(mut g, b, a, .Imports, .Resolved, "./a", 1u32)
+    al_t_dep(mut g, a, c, .Imports, .Resolved, "../lib/c", 2u32)
+    al_t_dep(mut g, c, d, .Exports, .Resolved, "./d", 1u32)
+    al_t_dep(mut g, b, d, .Imports, .Resolved, "../lib/d", 2u32)
+    al_t_dep(mut g, a, react, .Imports, .External, "react", 3u32)
+    al_t_dep(mut g, c, react, .Imports, .External, "react", 2u32)
+    al_t_dep(mut g, d, missing, .Imports, .Unresolved, "./missing", 3u32)
+    al_t_dep(mut g, b, c, .Imports, .Ambiguous, "../lib/c", 3u32)
+    al_t_dep(mut g, fa, cc, .Calls, .Resolved, "C", 4u32)
+    g
+}
+
+test "algo: metrics on a hand-built mini repo" {
+    let g = al_t_repo()
+    let m = compute_metrics(g, 9)
+    assert m.total_files == 9
+    assert m.source_files == 5
+    assert m.symbols == 3
+    assert m.edges == g.edge_count() && m.edges == 21
+    assert m.dep_edges == 10
+    assert m.externals == 1
+    assert m.unresolved_imports == 1
+    assert m.ambiguous_imports == 1
+    assert m.cycle_groups == 1
+    assert m.files_in_cycles == 2
+    assert m.max_depth == 3
+}
+
+test "algo: metrics rankings sort by value then path and skip zero" {
+    let g = al_t_repo()
+    let m = compute_metrics(g, 9)
+    let dep: Vec<str> = [g.nodes[r.node].path.clone() for r in m.most_depended]
+    assert dep == ["lib/c.ts", "lib/d.ts", "src/a.ts", "src/b.ts"]
+    assert [r.value for r in m.most_depended] == [2u64, 2, 2, 1]
+    let cpl: Vec<str> = [g.nodes[r.node].path.clone() for r in m.most_coupled]
+    assert cpl == ["src/a.ts", "src/b.ts", "lib/c.ts", "lib/d.ts", "index.ts"]
+    assert [r.value for r in m.most_coupled] == [4u64, 4, 3, 2, 1]
+}
+
+test "algo: metrics per-directory distribution counts cross-dir edges only" {
+    let m = compute_metrics(al_t_repo(), 9)
+    assert m.by_dir == [
+        DirStat { dir: ".", files: 1, out_deps: 1, in_deps: 0 },
+        DirStat { dir: "lib", files: 2, out_deps: 0, in_deps: 3 },
+        DirStat { dir: "src", files: 2, out_deps: 3, in_deps: 1 },
+    ]
+}
+
+test "algo: metrics on an empty graph and top 10 cap" {
+    let e = compute_metrics(Graph.new(), 0)
+    assert e.source_files == 0 && e.max_depth == 0 && e.by_dir.is_empty() && e.most_depended.is_empty()
+    // 12 files all importing hub.ts; hub imports each back -> one big cycle
+    let g = Graph.new()
+    let hub = al_t_file(mut g, "hub.ts")
+    for i in 0..12u64 {
+        let f = al_t_file(mut g, "f$i.ts")
+        al_t_dep(mut g, f, hub, .Imports, .Resolved, "./hub", 1u32)
+    }
+    let m = compute_metrics(g, 13)
+    assert m.most_depended.len() == 1 && m.most_depended[0].node == hub && m.most_depended[0].value == 12
+    assert m.most_coupled.len() == 10
+    assert m.most_coupled[0].node == hub
+    assert m.cycle_groups == 0 && m.max_depth == 1
+}
+
+test "algo: review metrics tolerate empty and odd file paths" {
+    let g = Graph.new()
+    let e = g.add_node(.File, "file:", "", "")
+    let s = g.add_node(.File, "file:/abs.ts", "abs.ts", "/abs.ts")
+    al_t_dep(mut g, s, e, .Imports, .Resolved, "x", 1u32)
+    let m = compute_metrics(g, 2)
+    assert m.source_files == 2 && m.by_dir.len() == 2
+}

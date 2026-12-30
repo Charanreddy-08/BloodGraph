@@ -1,0 +1,247 @@
+namespace bloodgraph
+
+priv fn lx_tag(k: TokKind) -> str {
+    match k {
+        .Ident => "I"
+        .Number => "N"
+        .String => "S"
+        .Template => "T"
+        .TemplateHead => "TH"
+        .TemplateMiddle => "TM"
+        .TemplateTail => "TT"
+        .Regex => "R"
+        .Punct => "P"
+        .JsxText => "X"
+        .Eof => "EOF"
+    }
+}
+
+/// Tokens as `KIND:text` joined by single spaces, without the final Eof.
+priv fn lx_render(src: str, lang: Lang) -> str {
+    let r = tokenize(src, lang)
+    let out = ""
+    for t in r.tokens {
+        if t.kind == .Eof { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(lx_tag(t.kind))
+        out.push(":")
+        out.push(t.text)
+    }
+    out
+}
+
+priv fn lx_diag_msgs(src: str, lang: Lang) -> Vec<str> {
+    [d.msg.clone() for d in tokenize(src, lang).diagnostics]
+}
+
+/// Every token has a 1-based location, locations never go backwards, and the last token is Eof.
+priv fn lx_assert_locs_valid(r: LexResult) {
+    assert r.tokens.len() > 0
+    assert r.tokens[r.tokens.len() - 1].kind == .Eof
+    let line: u32 = 1
+    let col: u32 = 1
+    for t in r.tokens {
+        assert t.loc.line >= 1u32 && t.loc.col >= 1u32
+        assert t.loc.line > line || (t.loc.line == line && t.loc.col >= col)
+        assert t.loc.line.to_u64() <= r.lines + 1
+        line = t.loc.line
+        col = t.loc.col
+    }
+    for d in r.diagnostics { assert d.loc.line >= 1u32 && d.loc.col >= 1u32 }
+}
+
+test "lexer: identifiers, private names and non-ascii" {
+    assert lx_render(r"$a _b café x1 #priv a.b", .JavaScript) == "I:$$a I:_b I:café I:x1 I:#priv I:a P:. I:b"
+}
+
+test "lexer: numbers in every notation" {
+    let got = lx_render("0x1F 0o17 0B101 1_000 1e10 2.5E-3 10n .5 1..toString 0xFFn", .JavaScript)
+    assert got == "N:0x1F N:0o17 N:0B101 N:1_000 N:1e10 N:2.5E-3 N:10n N:.5 N:1. P:. I:toString N:0xFFn"
+}
+
+test "lexer: strings with escapes and line continuations" {
+    assert lx_render(r#"'a\'b' "c\"d" 'e\\' "x/y" 'q"'"#, .JavaScript) == r#"S:a\'b S:c\"d S:e\\ S:x/y S:q""#
+    // A backslash before LF or CRLF continues the string on the next line.
+    let r = tokenize("x = \"ab\\\r\ncd\" + 'e\\\nf'; y", .JavaScript)
+    assert r.diagnostics.is_empty()
+    assert r.tokens[2].kind == .String && r.tokens[2].text == "ab\\\r\ncd"
+    assert r.tokens[4].text == "e\\\nf"
+    assert r.tokens[6].text == "y" && r.tokens[6].loc == Loc { line: 3u32, col: 5u32 }
+}
+
+test "lexer: templates with nested templates and braces in substitutions" {
+    let got = lx_render(r#"`a${b + `c${d}e`}f${ {x:1}.x }g` / 2"#, .JavaScript)
+    assert got == "TH:a I:b P:+ TH:c I:d TT:e TM:f P:{ I:x P:: N:1 P:} P:. I:x TT:g P:/ N:2"
+    assert lx_render(r"`plain ${'}'} \` ok`", .JavaScript) == "TH:plain  S:} TT: \\` ok"
+    assert lx_render("``", .JavaScript) == "T:"
+}
+
+test "lexer: comments are skipped and never mistaken for regex" {
+    let r = tokenize("a // x /re/ import\n/* / { ' */ b /**/ / c", .JavaScript)
+    assert r.diagnostics.is_empty()
+    assert r.tokens.len() == 5
+    assert r.tokens[1].text == "b" && r.tokens[1].nl_before && r.tokens[1].loc == Loc { line: 2u32, col: 13u32 }
+    assert r.tokens[2].kind == .Punct && r.tokens[2].text == "/"
+    assert !r.tokens[2].nl_before
+}
+
+test "lexer: regex literals versus division" {
+    let got = lx_render(r#"x = /[/"']+/g; y = a / b / c; return /re\/x/i.test(s)"#, .JavaScript)
+    assert got == r#"I:x P:= R:/[/"']+/g P:; I:y P:= I:a P:/ I:b P:/ I:c P:; I:return R:/re\/x/i P:. I:test P:( I:s P:)"#
+    assert lx_render("f(1) / 2 / g[0] / h", .JavaScript) == "I:f P:( N:1 P:) P:/ N:2 P:/ I:g P:[ N:0 P:] P:/ I:h"
+    assert lx_render("typeof /x/ + (/y/) + [/z/]", .JavaScript) == "I:typeof R:/x/ P:+ P:( R:/y/ P:) P:+ P:[ R:/z/ P:]"
+    assert lx_render("a /= 2; b = /=/", .JavaScript) == "I:a P:/= N:2 P:; I:b P:= R:/=/"
+    assert lx_render("case /a/: yield /b/", .JavaScript) == "I:case R:/a/ P:: I:yield R:/b/"
+}
+
+test "lexer: punctuators use longest match" {
+    let got = lx_render("a >>>= b?.c ?? d ??= e ** f **= g ... h => i === j !== k a?.5:1 x >> y >>> z <<= w &&= v ||= u", .JavaScript)
+    assert got == "I:a P:>>>= I:b P:?. I:c P:?? I:d P:??= I:e P:** I:f P:**= I:g P:... I:h P:=> I:i P:=== I:j P:!== I:k I:a P:? N:.5 P:: N:1 I:x P:>> I:y P:>>> I:z P:<<= I:w P:&&= I:v P:||= I:u"
+}
+
+test "lexer: bom, crlf and shebang keep locations exact" {
+    let r = tokenize("\u{feff}#!/usr/bin/env node\r\nlet a = 1;\r\n  b\rc", .JavaScript)
+    assert r.diagnostics.is_empty()
+    assert r.tokens[0].text == "let" && r.tokens[0].loc == Loc { line: 2u32, col: 1u32 }
+    assert r.tokens[1].loc == Loc { line: 2u32, col: 5u32 }
+    assert r.tokens[5].text == "b" && r.tokens[5].loc == Loc { line: 3u32, col: 3u32 } && r.tokens[5].nl_before
+    assert r.tokens[6].text == "c" && r.tokens[6].loc == Loc { line: 4u32, col: 1u32 }
+    assert r.lines == 4
+    assert tokenize("", .JavaScript).lines == 0
+    assert tokenize("a\n", .JavaScript).lines == 1
+    assert tokenize("a\nb", .JavaScript).lines == 2
+}
+
+test "lexer: jsx elements, attributes, text and fragments" {
+    let src = r#"const e = <div className="a" data-x='b' on={f(1)}>Don't "stop" {x}<br/><>frag</></div>;"#
+    let got = lx_render(src, .Jsx)
+    assert got == r#"I:const I:e P:= P:< I:div I:className P:= S:a I:data-x P:= S:b I:on P:= P:{ I:f P:( N:1 P:) P:} P:> X:Don't "stop"  P:{ I:x P:} P:< I:br P:/ P:> P:< P:> X:frag P:< P:/ P:> P:< P:/ I:div P:> P:;"#
+    assert tokenize(src, .Jsx).diagnostics.is_empty()
+}
+
+test "lexer: jsx nests inside expression containers and ends cleanly" {
+    let src = r"return (<ul>{items.map(i => <li key={i}>{i} isn't {`t${i}`}</li>)}</ul>) / 2"
+    let r = tokenize(src, .Tsx)
+    assert r.diagnostics.is_empty()
+    let got = lx_render(src, .Tsx)
+    assert got == "I:return P:( P:< I:ul P:> P:{ I:items P:. I:map P:( I:i P:=> P:< I:li I:key P:= P:{ I:i P:} P:> P:{ I:i P:} X: isn't  P:{ TH:t I:i TT: P:} P:< P:/ I:li P:> P:) P:} P:< P:/ I:ul P:> P:) P:/ N:2"
+}
+
+test "lexer: typescript generics are not jsx" {
+    let ts = "let m: Map<string, Array<number>> = new Map<string, Array<number>>(); if (a < b) {}"
+    let got = lx_render(ts, .TypeScript)
+    assert got == "I:let I:m P:: I:Map P:< I:string P:, I:Array P:< I:number P:>> P:= I:new I:Map P:< I:string P:, I:Array P:< I:number P:>> P:( P:) P:; I:if P:( I:a P:< I:b P:) P:{ P:}"
+    // In TSX a `<` after an identifier is still an operator.
+    assert lx_render("useState<boolean>(false)", .Tsx) == "I:useState P:< I:boolean P:> P:( I:false P:)"
+    // In plain JS/TS, `<div>` in expression position is just punctuation.
+    assert lx_render("x = <div>", .JavaScript) == "I:x P:= P:< I:div P:>"
+}
+
+test "lexer: unterminated literals and comments give diagnostics" {
+    assert lx_diag_msgs("a = 'abc\nb", .JavaScript) == ["unterminated string literal"]
+    assert lx_diag_msgs(r"a = `abc ${x", .JavaScript) == ["unterminated template literal"]
+    assert lx_diag_msgs("a = `abc", .JavaScript) == ["unterminated template literal"]
+    assert lx_diag_msgs("a = /abc\n", .JavaScript) == ["unterminated regular expression"]
+    assert lx_diag_msgs("a /* abc", .JavaScript) == ["unterminated block comment"]
+    assert lx_diag_msgs("x = <div><p>", .Jsx) == ["unterminated JSX element"]
+    assert lx_diag_msgs("a \\ b", .JavaScript) == ["unexpected character"]
+    let r = tokenize("f('x\n) + 1", .JavaScript)
+    assert r.tokens[2].kind == .String && r.tokens[2].text == "x"
+    assert r.tokens[3].text == ")" && r.tokens[3].loc.line == 2u32
+}
+
+/// A pseudo-random soup of JS-significant characters (LCG over `seed`).
+priv fn lx_soup(seed: u64, len: u64) -> str {
+    let alphabet = "{}()[]<>/\\'\"`$ \n\r*=+-.?!:;,#@abcx01_\tn"
+    let s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let out = ""
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let k = (s >> 33) % (alphabet.len() + 1)
+        if k == alphabet.len() {
+            out.push("é")
+        } else {
+            let v: view str = alphabet[k..k + 1]
+            out.push(v)
+        }
+    }
+    out
+}
+
+test "lexer: random soups terminate with valid locations" (seed: u64) {
+    for round in 0..20u64 {
+        let src = lx_soup(seed * 100 + round, 50 + round * 40)
+        lx_assert_locs_valid(tokenize(src, .JavaScript))
+        lx_assert_locs_valid(tokenize(src, .Tsx))
+    }
+}
+
+@timeout(ms: 60000)
+test "lexer: tokenizes a 200KB file" {
+    let chunk = r#"(a, b) { const s = `x${a + `y${b}`}z`; return /[/]+/g.test(s) ? a / b : <div className="c">it's {a}</div>; } // done
+"#
+    let src = ""
+    let n: u64 = 0
+    while src.len() < 200000 {
+        src.push("export function f${n}")
+        src.push(chunk)
+        n += 1
+    }
+    let r = tokenize(src, .Tsx)
+    assert r.diagnostics.is_empty()
+    assert r.lines == n
+    assert r.tokens.len() > n * 40
+    lx_assert_locs_valid(r)
+    let f = extract("big.tsx", .Tsx, src)
+    assert f.diagnostics.is_empty()
+    assert f.symbols.len() == n && f.exports.len() == n
+    // Pathological chains stay linear and bounded.
+    let deep = "const "
+    for _ in 0..5000u64 { deep.push("[") }
+    let decl = ""
+    for _ in 0..20000u64 { decl.push("declare ") }
+    assert extract("p.ts", .TypeScript, deep).diagnostics.len() == 5000
+    assert extract("q.ts", .TypeScript, decl).symbols.is_empty()
+}
+
+test "lexer: review division after postfix operators and property keywords" {
+    assert lx_render("i++ / 2 / j-- / 3", .JavaScript) == "I:i P:++ P:/ N:2 P:/ I:j P:-- P:/ N:3"
+    assert lx_render("o.return / 2 / o?.delete / 3", .JavaScript) == "I:o P:. I:return P:/ N:2 P:/ I:o P:?. I:delete P:/ N:3"
+    // Prefix operators still allow a regex.
+    assert lx_render("x = !/a/.test(s)", .JavaScript) == "I:x P:= P:! R:/a/ P:. I:test P:( I:s P:)"
+}
+
+test "lexer: review tsx generic arrows are not jsx" {
+    let src = "const f = <T,>(x: T) => x; const g = <T extends object>(v: T): T => v; const e = <div/>"
+    let r = tokenize(src, .Tsx)
+    assert r.diagnostics.is_empty()
+    assert lx_render(src, .Tsx) == "I:const I:f P:= P:< I:T P:, P:> P:( I:x P:: I:T P:) P:=> I:x P:; I:const I:g P:= P:< I:T I:extends I:object P:> P:( I:v P:: I:T P:) P:: I:T P:=> I:v P:; I:const I:e P:= P:< I:div P:/ P:>"
+    // `<T extends>` with no type after `extends` is still a JSX attribute.
+    assert lx_render("x = <A extends>t</A>", .Jsx) == "I:x P:= P:< I:A I:extends P:> X:t P:< P:/ I:A P:>"
+}
+
+test "lexer: review jsx text never starts comments, regexes or strings" {
+    let src = r#"x = <p title="a>b" alt='it"s'>http://x.y /* no */ it's {/* c */ v} <A r={<B/>}/></p> / 2"#
+    let r = tokenize(src, .Jsx)
+    assert r.diagnostics.is_empty()
+    assert lx_render(src, .Jsx) == r#"I:x P:= P:< I:p I:title P:= S:a>b I:alt P:= S:it"s P:> X:http://x.y /* no */ it's  P:{ I:v P:} P:< I:A I:r P:= P:{ P:< I:B P:/ P:> P:} P:/ P:> P:< P:/ I:p P:> P:/ N:2"#
+}
+
+test "lexer: review regex classes with escaped brackets" {
+    assert lx_render(r"/[\]/]+/g.test(s) / 2", .JavaScript) == r"R:/[\]/]+/g P:. I:test P:( I:s P:) P:/ N:2"
+}
+
+test "lexer: review deeply nested templates and jsx stay iterative" {
+    let src = "x = "
+    for _ in 0..5000u64 { src.push(r"`${") }
+    src.push("y")
+    for _ in 0..5000u64 { src.push("}`") }
+    let r = tokenize(src, .JavaScript)
+    assert r.diagnostics.is_empty()
+    lx_assert_locs_valid(r)
+    let open = "x = "
+    for _ in 0..5000u64 { open.push("<a>{") }
+    let o = tokenize(open, .Jsx)
+    assert o.diagnostics.len() > 0
+    lx_assert_locs_valid(o)
+}

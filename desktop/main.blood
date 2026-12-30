@@ -1,0 +1,114 @@
+/// Entry point: `bloodgraph-desktop [repo] [--select path] [--view graph|dashboard|search|settings]
+/// [--focus] [--layout layered|force|grouped]`. `--headless-render out.png --frames N` is read by
+/// the ui shell itself; it is skipped here and makes a missing index get built before the first frame.
+namespace bloodgraph.desktop
+
+pub struct Args {
+    pub root: str = ""
+    pub select: str = ""
+    pub tab: Tab = .Graph
+    pub layout: bloodgraph.LayoutKind = .Layered
+    pub focus: bool = false
+    pub headless: bool = false
+}
+
+pub fn parse_args(argv: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let t = argv[i].clone()
+        let next = if i + 1 < argv.len() { argv[i + 1].clone() } else { "" }
+        if t == "--headless-render" || t == "--frames" {
+            if t == "--headless-render" { a.headless = true }
+            i += 2
+            continue
+        }
+        if t == "--select" {
+            a.select = next
+            i += 2
+            continue
+        }
+        if t == "--view" {
+            a.tab = match next {
+                "dashboard" => .Dashboard
+                "search" => .Search
+                "settings" => .Settings
+                _ => .Graph
+            }
+            i += 2
+            continue
+        }
+        if t == "--layout" {
+            a.layout = match next {
+                "force" => .Force
+                "grouped" => .Grouped
+                _ => .Layered
+            }
+            i += 2
+            continue
+        }
+        if t == "--focus" {
+            a.focus = true
+        } else if !t.starts_with("--") && a.root.is_empty() {
+            a.root = t
+        }
+        i += 1
+    }
+    a
+}
+
+/// Initial state: the stored index of the given repository (built first when rendering headless).
+pub const WIN_W: f32 = 1440.0
+pub const WIN_H: f32 = 900.0
+
+pub fn initial_state(a: Args) -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let s = new_state(a.root)
+    // canvas size of the initial window, so the first fit is right before any input
+    s.cw = WIN_W - EXPLORER_W - INSPECTOR_W
+    s.ch = WIN_H - TOP_H - TABS_H - FOOT_H
+    s.tab = a.tab
+    s.layout = a.layout
+    s.focus = a.focus
+    if !a.root.is_empty() {
+        load_stored(mut s)
+        if !s.has_graph && a.headless { index_now(mut s, false) }
+    }
+    if !a.select.is_empty() && s.has_graph {
+        if s.graph.file(a.select) is .Some(id) {
+            select(mut s, id)
+        } else {
+            s.status = "--select: '${a.select}' is not an indexed file"
+        }
+        if !s.focus { rebuild(mut s) }
+        fit(mut s)
+    }
+    s
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    match msg {
+        .Index => {
+            if start_index(mut s, false) { cmds.after(std.time.millis(1i64), Msg.Step) }
+        }
+        .Reindex => {
+            if start_index(mut s, true) { cmds.after(std.time.millis(1i64), Msg.Step) }
+        }
+        .Step => {
+            if step_index(mut s) { cmds.after(std.time.millis(1i64), Msg.Step) }
+        }
+        .Cancel => cancel_index(mut s)
+        .RefreshGit => refresh_git(mut s)
+        m => {
+            let _ = reduce(mut s, m)
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let a = parse_args(std.os.args())
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = initial_state(a)
+        provide { ui.WindowHost } { ui.run("BloodGraph", WIN_W, WIN_H, s, draw, on) }
+    }
+}

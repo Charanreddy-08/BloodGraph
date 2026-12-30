@@ -1,0 +1,481 @@
+/// Desktop app state and the pure part of the reducer: selection, focus filtering, layout, fit,
+/// pan/zoom/drag, explorer tree and search. Host effects (indexing, git, rules) live in host.blood.
+namespace bloodgraph.desktop
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Graph, Dashboard, Search, Settings }
+
+/// Focus direction: what the neighbourhood of the selected node follows.
+@derive(Copy, Eq, Show)
+pub enum Dir { Deps, Dependents, Both }
+
+pub enum Msg {
+    RootEdit(str)
+    Index
+    Reindex
+    Step
+    Cancel
+    RefreshGit
+    SetTab(Tab)
+    /// Node id plus the graph generation it was drawn from (ids change when a re-index lands).
+    Select { id: u64, gen: u64 }
+    ToggleDir(str)
+    SetLayout(bloodgraph.LayoutKind)
+    Depth(i64)
+    ToggleFocus
+    SetDir(Dir)
+    ToggleExt
+    ToggleUnres
+    /// Fit the graph into the canvas of this size (as drawn).
+    Fit { w: f32, h: f32 }
+    Query(str)
+    Down { x: f32, y: f32, w: f32, h: f32 }
+    Move { x: f32, y: f32 }
+    Up
+    Wheel { x: f32, y: f32, dy: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pos { pub x: f32, pub y: f32 }
+
+/// A drawn edge between two visible nodes (indices into `State.vis`).
+@derive(Copy, Eq, Show)
+pub struct VEdge { pub a: u64, pub b: u64, pub cyc: bool }
+
+/// A directory box of the Grouped layout, in world coordinates.
+@derive(Eq, Show)
+pub struct GroupBox { pub name: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// One row of the explorer tree.
+@derive(Eq, Show)
+pub struct ExRow { pub label: str, pub depth: u64, pub dir: bool, pub key: str, pub open: bool }
+
+pub const NODE_H: f32 = 30.0
+pub const NONE: u64 = 18446744073709551615u64
+
+pub struct State {
+    /// Repository path as typed in the top bar.
+    pub root: str = ""
+    /// Root of the graph currently shown.
+    pub loaded_root: str = ""
+    pub index_path: str = ""
+    /// Database of the running job; becomes `index_path` only when the run completes.
+    pub job_index_path: str = ""
+    pub status: str = "not indexed yet"
+    pub job: Option<bloodgraph.index.IndexJob> = .None
+    pub graph: bloodgraph.Graph
+    pub has_graph: bool = false
+    pub total_files: u64 = 0
+    pub metrics: Option<bloodgraph.RepoMetrics> = .None
+    pub top_out: Vec<bloodgraph.Ranked> = []
+    /// Per node id: 1-based file cycle component, 0 when not in a cycle.
+    pub cyc_comp: Vec<u64> = []
+    pub violations: Vec<bloodgraph.Violation> = []
+    pub rules_note: str = "not indexed yet"
+    pub git_note: str = "not indexed yet"
+    pub changed: Vec<str> = []
+    pub impact: Option<bloodgraph.Impact> = .None
+    pub search: Option<bloodgraph.SearchIndex> = .None
+    pub query: str = ""
+    pub hits: Vec<bloodgraph.SearchHit> = []
+    /// Indexed file paths, sorted.
+    pub files: Vec<str> = []
+    pub collapsed: Set<str> = Set.new()
+    pub tab: Tab = .Graph
+    pub layout: bloodgraph.LayoutKind = .Layered
+    pub depth: u64 = 1
+    pub focus: bool = false
+    pub dir: Dir = .Both
+    pub hide_ext: bool = false
+    pub hide_unres: bool = false
+    /// Selected graph node id, -1 for none.
+    pub selected: i64 = -1
+    /// Visible node ids with their layout boxes and the edges between them.
+    pub vis: Vec<u64> = []
+    pub pos: Vec<Pos> = []
+    pub sizes: Vec<bloodgraph.LSize> = []
+    pub vedges: Vec<VEdge> = []
+    pub groups: Vec<GroupBox> = []
+    pub ox: f32 = 0.0
+    pub oy: f32 = 0.0
+    pub zoom: f32 = 1.0
+    /// Visible index being dragged, -1 for none.
+    pub drag: i64 = -1
+    pub panning: bool = false
+    pub moved: bool = false
+    /// Incremented whenever a new graph is installed; stale `Select` messages are dropped.
+    pub gen: u64 = 0
+    pub lx: f32 = 0.0
+    pub ly: f32 = 0.0
+    /// Last known graph canvas size (updated from pointer events).
+    pub cw: f32 = 830.0
+    pub ch: f32 = 760.0
+}
+
+pub fn new_state(root: str) -> State { State { root: root.clone(), graph: bloodgraph.Graph.new() } }
+
+/// Short label for a node: file basename, else its name, else its key.
+pub fn node_label(g: bloodgraph.Graph, id: u64) -> str {
+    let n = g.nodes[id]
+    let s = if n.kind == .File && !n.path.is_empty() { dk_basename(n.path) } else { n.name.clone() }
+    let t = if s.is_empty() { n.key.clone() } else { s }
+    if t.len() > 34 { "${t[0..31]}..." } else { t }
+}
+
+/// Repository path for files, otherwise the name.
+pub fn node_path(g: bloodgraph.Graph, id: u64) -> str {
+    let n = g.nodes[id]
+    if n.path.is_empty() { n.name.clone() } else { n.path.clone() }
+}
+
+priv fn dk_basename(p: str) -> str {
+    let parts = p.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn dk_node_w(label: str) -> f32 { std.num.clamp(label.len().to_f32() * 7.0 + 26.0, 80.0, 250.0) }
+
+/// Installs a freshly indexed or loaded graph and derives everything the views read.
+pub fn set_graph(mut s: State, move g: bloodgraph.Graph, total_files: u64) {
+    let keep = if s.selected >= 0 && s.selected.to_u64() < s.graph.node_count() { s.graph.nodes[s.selected.to_u64()].key.clone() } else { "" }
+    s.graph = g
+    s.gen += 1
+    s.has_graph = true
+    s.total_files = total_files
+    s.metrics = .Some(bloodgraph.compute_metrics(s.graph, total_files))
+    s.cyc_comp = Vec.filled(s.graph.node_count(), 0u64)
+    let k: u64 = 0
+    for c in bloodgraph.cycles(s.graph, bloodgraph.DEP_EDGES) {
+        if s.graph.nodes[c[0]].kind != .File { continue }
+        k += 1
+        for n in c { s.cyc_comp[n] = k }
+    }
+    let files: Vec<str> = [s.graph.nodes[f].path.clone() for f in bloodgraph.file_nodes(s.graph)]
+    files.sort()
+    s.files = files
+    s.top_out = dk_top_fan_out(s.graph)
+    s.search = .Some(bloodgraph.SearchIndex.build(s.graph))
+    run_query(mut s)
+    s.selected = if keep.is_empty() { -1 } else { (s.graph.find(keep) ?? NONE).to_i64() }
+    if s.selected >= 0 && s.selected.to_u64() >= s.graph.node_count() { s.selected = -1 }
+    rebuild(mut s)
+    fit(mut s)
+}
+
+/// Top 10 files by distinct imported files (File neighbours only), like `compute_metrics` rankings.
+priv fn dk_top_fan_out(g: bloodgraph.Graph) -> Vec<bloodgraph.Ranked> {
+    let out: Vec<bloodgraph.Ranked> = []
+    for f in bloodgraph.file_nodes(g) {
+        let n: u64 = 0
+        for t in g.targets(f, bloodgraph.DEP_EDGES) {
+            if g.nodes[t].kind == .File { n += 1 }
+        }
+        if n > 0 { out.push(bloodgraph.Ranked { node: f, value: n }) }
+    }
+    out.sort_by { a, b =>
+        match b.value.cmp(a.value) {
+            .Equal => g.nodes[a.node].path.cmp(g.nodes[b.node].path)
+            o => o
+        }
+    }
+    out.truncate(10)
+    out
+}
+
+priv fn dk_shown(s: State, n: u64) -> bool {
+    match s.graph.nodes[n].kind {
+        .File => true
+        .External => !s.hide_ext
+        .Unresolved => !s.hide_unres
+        _ => false
+    }
+}
+
+/// Node ids the graph view shows: File/External/Unresolved minus hidden kinds; in focus mode only
+/// the selected node's `depth`-hop neighbourhood along dependency edges in direction `dir`.
+pub fn visible_nodes(s: State) -> Vec<u64> {
+    let n = s.graph.node_count()
+    if s.focus && s.selected >= 0 && s.selected.to_u64() < n {
+        let sel = s.selected.to_u64()
+        let keep = Vec.filled(n, false)
+        if s.dir != .Dependents {
+            for r in bloodgraph.bfs(s.graph, sel, bloodgraph.DEP_EDGES, false, s.depth) { keep[r.node] = true }
+        }
+        if s.dir != .Deps {
+            for r in bloodgraph.bfs(s.graph, sel, bloodgraph.DEP_EDGES, true, s.depth) { keep[r.node] = true }
+        }
+        let out: Vec<u64> = []
+        for i in 0..n {
+            if keep[i] && (i == sel || dk_shown(s, i)) { out.push(i) }
+        }
+        return out
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if dk_shown(s, i) { out.push(i) }
+    }
+    out
+}
+
+/// Recomputes the visible nodes, their edges and the layout.
+pub fn rebuild(mut s: State) {
+    let vis = visible_nodes(s)
+    let n = s.graph.node_count()
+    let idx = Vec.filled(n, NONE)
+    for i in 0..vis.len() { idx[vis[i]] = i }
+    let seen: Set<u64> = Set.new()
+    let edges: Vec<VEdge> = []
+    for e in s.graph.edges {
+        if (bloodgraph.kind_bit(e.kind) & bloodgraph.DEP_EDGES) == 0u32 || e.from == e.to { continue }
+        let a = idx[e.from]
+        let b = idx[e.to]
+        if a == NONE || b == NONE { continue }
+        if !seen.insert(a * vis.len() + b) { continue }
+        let cyc = s.cyc_comp[e.from] != 0 && s.cyc_comp[e.from] == s.cyc_comp[e.to]
+        edges.push(VEdge { a, b, cyc })
+    }
+    let sizes: Vec<bloodgraph.LSize> = [bloodgraph.LSize { w: dk_node_w(node_label(s.graph, id)), h: NODE_H } for id in vis]
+    let ledges: Vec<bloodgraph.LEdge> = [bloodgraph.LEdge { from: e.a, to: e.b } for e in edges]
+    // Grouped: one group per directory (first two levels), externals and unresolved in their own.
+    let groups: Vec<u64> = []
+    let names: Vec<str> = []
+    if s.layout == .Grouped {
+        let gr = bloodgraph.group_files(s.graph, 2)
+        let dense: Map<str, u64> = Map.new()
+        for id in vis {
+            let name = match s.graph.nodes[id].kind {
+                .External => "(external packages)"
+                .Unresolved => "(unresolved imports)"
+                _ => if gr.group_of.lookup(id) is .Some(gi) { gr.groups[gi].name.clone() } else { "." }
+            }
+            if !dense.contains(name) {
+                dense.insert(name.clone(), names.len())
+                names.push(name.clone())
+            }
+            groups.push(dense.lookup(name) ?? 0)
+        }
+    }
+    let r = bloodgraph.layout(bloodgraph.LayoutInput { sizes: sizes.clone(), edges: ledges, groups }, s.layout, bloodgraph.LayoutOptions { h_gap: 36.0, v_gap: 70.0 })
+    s.pos = [Pos { x: p.x, y: p.y } for p in r.pos]
+    s.groups = []
+    for i in 0..names.len() {
+        if i < r.group_rects.len() {
+            let gr = r.group_rects[i]
+            s.groups.push(GroupBox { name: names[i].clone(), x: gr.x, y: gr.y, w: gr.w, h: gr.h })
+        }
+    }
+    s.vis = vis
+    s.sizes = sizes
+    s.vedges = edges
+    s.drag = -1
+}
+
+/// Centres the visible graph in the canvas at a zoom that shows all of it (at most 1.5x).
+pub fn fit(mut s: State) {
+    if s.pos.is_empty() {
+        s.ox = 0.0
+        s.oy = 0.0
+        s.zoom = 1.0
+        return
+    }
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = -std.f32.INFINITY
+    let y1 = -std.f32.INFINITY
+    for i in 0..s.pos.len() {
+        x0 = std.f32.min(x0, s.pos[i].x)
+        y0 = std.f32.min(y0, s.pos[i].y)
+        x1 = std.f32.max(x1, s.pos[i].x + s.sizes[i].w)
+        y1 = std.f32.max(y1, s.pos[i].y + s.sizes[i].h)
+    }
+    for gb in s.groups {
+        x0 = std.f32.min(x0, gb.x)
+        y0 = std.f32.min(y0, gb.y)
+        x1 = std.f32.max(x1, gb.x + gb.w)
+        y1 = std.f32.max(y1, gb.y + gb.h)
+    }
+    let w = std.f32.max(x1 - x0, 1.0)
+    let h = std.f32.max(y1 - y0, 1.0)
+    let z = std.num.clamp(std.f32.min((s.cw - 48.0) / w, (s.ch - 48.0) / h), 0.05, 1.5)
+    s.zoom = z
+    s.ox = (s.cw - w * z) / 2.0 - x0 * z
+    s.oy = (s.ch - h * z) / 2.0 - y0 * z
+}
+
+/// Visible index under canvas point (`x`, `y`), -1 for none. Later (top-most) nodes win.
+pub fn hit(s: State, x: f32, y: f32) -> i64 {
+    let wx = (x - s.ox) / s.zoom
+    let wy = (y - s.oy) / s.zoom
+    let i = s.pos.len()
+    while i > 0 {
+        i -= 1
+        let p = s.pos[i]
+        if wx >= p.x && wx <= p.x + s.sizes[i].w && wy >= p.y && wy <= p.y + s.sizes[i].h { return i.to_i64() }
+    }
+    -1
+}
+
+/// Selects graph node `id`; in focus mode the neighbourhood is recomputed around it.
+pub fn select(mut s: State, id: u64) {
+    if id >= s.graph.node_count() { return }
+    // A symbol (search hit) selects its file.
+    let n = s.graph.nodes[id]
+    let target = if n.kind == .File || n.kind == .External || n.kind == .Unresolved { id } else { s.graph.file(n.path) ?? id }
+    s.selected = target.to_i64()
+    if s.focus {
+        rebuild(mut s)
+        fit(mut s)
+    }
+}
+
+pub fn run_query(mut s: State) {
+    s.hits = []
+    let taken = std.mem.replace(mut s.search, .None)
+    match move taken {
+        .Some(ix) => {
+            s.hits = ix.query(s.query, bloodgraph.SearchFilter { limit: 200 })
+            s.search = .Some(ix)
+        }
+        .None => {}
+    }
+}
+
+/// Explorer rows from the indexed file paths: directories (with their open state) and files,
+/// skipping everything under a collapsed directory.
+pub fn explorer_rows(s: State) -> Vec<ExRow> {
+    let rows: Vec<ExRow> = []
+    let prev: Vec<str> = []
+    for f in s.files {
+        let parts = f.split("/")
+        let dirs = parts.len() - 1
+        let common: u64 = 0
+        while common < dirs && common < prev.len() && parts[common] == prev[common] { common += 1 }
+        let hidden = false
+        for d in 0..dirs {
+            let key = std.text.join(parts.slice(0, d + 1), "/")
+            let open = !s.collapsed.contains(key)
+            if d >= common && !hidden { rows.push(ExRow { label: parts[d].clone(), depth: d, dir: true, key: key.clone(), open }) }
+            if !open { hidden = true }
+        }
+        if !hidden { rows.push(ExRow { label: parts[dirs].clone(), depth: dirs, dir: false, key: f.clone(), open: false }) }
+        prev = [parts[i].clone() for i in 0..dirs]
+    }
+    rows
+}
+
+/// Applies every message that needs no host access; returns false for host messages.
+pub fn reduce(mut s: State, msg: Msg) -> bool {
+    match msg {
+        .RootEdit(t) => s.root = t.clone()
+        .SetTab(t) => s.tab = t
+        .Select { id, gen } => {
+            if gen == s.gen {
+                select(mut s, id)
+                s.tab = .Graph
+            }
+        }
+        .ToggleDir(d) => {
+            if s.collapsed.contains(d) { let _ = s.collapsed.remove(d) } else { let _ = s.collapsed.insert(d.clone()) }
+        }
+        .SetLayout(k) => {
+            s.layout = k
+            rebuild(mut s)
+            fit(mut s)
+        }
+        .Depth(d) => {
+            s.depth = std.num.clamp(s.depth.to_i64() + d, 1, 8).to_u64()
+            if s.focus {
+                rebuild(mut s)
+                fit(mut s)
+            }
+        }
+        .ToggleFocus => {
+            s.focus = !s.focus
+            rebuild(mut s)
+            fit(mut s)
+        }
+        .SetDir(d) => {
+            s.dir = d
+            if s.focus {
+                rebuild(mut s)
+                fit(mut s)
+            }
+        }
+        .ToggleExt => {
+            s.hide_ext = !s.hide_ext
+            rebuild(mut s)
+            fit(mut s)
+        }
+        .ToggleUnres => {
+            s.hide_unres = !s.hide_unres
+            rebuild(mut s)
+            fit(mut s)
+        }
+        .Fit { w, h } => {
+            if w > 0.0 && h > 0.0 {
+                s.cw = w
+                s.ch = h
+            }
+            fit(mut s)
+        }
+        .Query(q) => {
+            s.query = q.clone()
+            run_query(mut s)
+        }
+        .Down { x, y, w, h } => {
+            if w > 0.0 && h > 0.0 {
+                s.cw = w
+                s.ch = h
+            }
+            let i = hit(s, x, y)
+            s.drag = i
+            s.panning = i < 0
+            s.moved = false
+            s.lx = x
+            s.ly = y
+            // In focus mode the selection (and the neighbourhood) changes on release without a
+            // drag, so dragging a node never leaves the view centred on a different selection.
+            if i >= 0 && !s.focus {
+                s.selected = s.vis[i.to_u64()].to_i64()
+            }
+        }
+        .Move { x, y } => {
+            if s.drag >= 0 {
+                let i = s.drag.to_u64()
+                s.pos[i] = Pos { x: s.pos[i].x + (x - s.lx) / s.zoom, y: s.pos[i].y + (y - s.ly) / s.zoom }
+                s.moved = true
+            } else if s.panning {
+                s.ox += x - s.lx
+                s.oy += y - s.ly
+                s.moved = true
+            }
+            s.lx = x
+            s.ly = y
+        }
+        .Up => {
+            // A click (no drag) in focus mode re-centres the neighbourhood on the clicked node.
+            if s.drag >= 0 && !s.moved && s.focus {
+                s.selected = s.vis[s.drag.to_u64()].to_i64()
+                rebuild(mut s)
+                fit(mut s)
+            } else if s.panning && !s.moved {
+                s.selected = -1
+                if s.focus {
+                    rebuild(mut s)
+                    fit(mut s)
+                }
+            }
+            s.drag = -1
+            s.panning = false
+        }
+        .Wheel { x, y, dy } => {
+            let f: f32 = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }
+            let z = std.num.clamp(s.zoom * f, 0.05, 4.0)
+            s.ox = x - (x - s.ox) * (z / s.zoom)
+            s.oy = y - (y - s.oy) * (z / s.zoom)
+            s.zoom = z
+        }
+        _ => return false
+    }
+    true
+}

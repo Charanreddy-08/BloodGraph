@@ -1,0 +1,14 @@
+/// BloodGraph native desktop app: index a repository, explore its file dependency graph.
+Package {
+    name: "bloodgraph.desktop"
+    version: "0.1.0"
+    entry: "bloodgraph.desktop.main"
+    caps: [.Fs, .Env, .Clock, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bloodgraph", caps: [] },
+        Dep { name: "bloodgraph.index", caps: [.Fs, .Env, .Clock, .Stdio, .Process] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
+}

@@ -1,0 +1,193 @@
+﻿/// Host effects of the desktop app: cooperative indexing through `IndexJob`, loading a stored
+/// index, git working-tree impact and architecture rules. The index database always lives
+/// outside the analyzed repository (`prepare_index_dir`); nothing here writes into the repository.
+namespace bloodgraph.desktop
+
+priv fn dk_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+
+/// A store failure turned into the message shown in the status bar.
+@derive(Show)
+priv struct DkError {
+    msg: str
+}
+
+priv fn dk_start_job(dbp: str, root: str, full: bool, now: i64) -> bloodgraph.index.IndexJob needs { std.sys.Fs, std.sys.Clock } fails { DkError } {
+    try {
+        provide { sql.sqlite.Open(dbp, .{}) } {
+            bloodgraph.index.IndexJob.start(root, bloodgraph.index.IndexOptions { full }, now)?
+        }
+    } catch {
+        bloodgraph.index.StoreError { msg } => fail DkError { msg: "index error: $msg" }
+        _ => fail DkError { msg: "the index database at $dbp could not be used (delete it to rebuild)" }
+    }
+}
+
+priv fn dk_finish_job(dbp: str, move j: bloodgraph.index.IndexJob, now: i64) -> bloodgraph.index.IndexResult needs { std.sys.Fs, std.sys.Clock } fails { DkError } {
+    try {
+        provide { sql.sqlite.Open(dbp, .{}) } { j.finish(now)? }
+    } catch {
+        _ => fail DkError { msg: "saving the index failed; the previous index is kept" }
+    }
+}
+
+priv fn dk_cancel_job(dbp: str, move j: bloodgraph.index.IndexJob, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { DkError } {
+    try {
+        provide { sql.sqlite.Open(dbp, .{}) } { j.cancel(now)? }
+    } catch {
+        _ => fail DkError { msg: "the cancelled run could not be recorded; the next run rebuilds fully" }
+    }
+}
+
+priv fn dk_load_graph(dbp: str) -> (bloodgraph.Graph, u64) needs { std.sys.Fs, std.sys.Clock } fails { DkError } {
+    try {
+        provide { sql.sqlite.Open(dbp, .{}) } {
+            bloodgraph.index.store_open()?
+            let g = bloodgraph.index.load_graph()?
+            let total = std.num.parse_u64(bloodgraph.index.get_meta("total_files")? ?? "0") ?? 0
+            (g, total)
+        }
+    } catch {
+        _ => fail DkError { msg: "the stored index at $dbp could not be read; press Re-index" }
+    }
+}
+
+/// Opens a cooperative index run; returns true when `Msg.Step` should be scheduled.
+pub fn start_index(mut s: State, full: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.job.is_some() { return false }
+    let root = s.root.trim().clone()
+    if root.is_empty() {
+        s.status = "enter a repository path first"
+        return false
+    }
+    if !(std.sys.Fs.exists(root) ?? false) {
+        s.status = "repository '$root' does not exist"
+        return false
+    }
+    let dbp = bloodgraph.index.prepare_index_dir(root) catch {
+        std.sys.IoError { .. } => {
+            s.status = "cannot create the index directory for '$root'"
+            return false
+        }
+        bloodgraph.index.StoreError { msg } => {
+            s.status = msg
+            return false
+        }
+    }
+    s.job_index_path = dbp.clone()
+    let now = dk_now()
+    let j = dk_start_job(dbp, root, full, now) catch {
+        DkError { msg } => {
+            s.status = msg
+            return false
+        }
+    }
+    s.status = "scanning: ${j.scan.files.len()} source files found"
+    if root != s.loaded_root { s.selected = -1 }
+    s.job = .Some(j)
+    true
+}
+
+/// Handles one chunk of the running job; returns true while more steps are needed.
+pub fn step_index(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let taken = std.mem.replace(mut s.job, .None)
+    let .Some(j) = taken else { return false }
+    if !j.step() {
+        let pct = (j.progress() * 100.0).to_u64()
+        s.status = "indexing ${j.next}/${j.scan.files.len()} files ($pct%)"
+        s.job = .Some(j)
+        return true
+    }
+    let dbp = s.job_index_path.clone()
+    let now = dk_now()
+    let jroot = j.root.clone()
+    let r = dk_finish_job(dbp, j, now) catch {
+        DkError { msg } => {
+            s.status = msg
+            return false
+        }
+    }
+    let st = r.stats
+    s.loaded_root = jroot
+    s.index_path = dbp
+    s.status = "indexed ${st.source_files} files (${st.parsed} parsed, ${st.reused} reused, ${st.removed} removed)"
+    set_graph(mut s, r.graph.clone(), r.scan.total_files)
+    after_load(mut s)
+    false
+}
+
+/// Abandons the running job; the stored index is left as it was.
+pub fn cancel_index(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let taken = std.mem.replace(mut s.job, .None)
+    let .Some(j) = taken else { return }
+    let dbp = s.job_index_path.clone()
+    let now = dk_now()
+    s.status = "indexing cancelled; the previous index is kept"
+    dk_cancel_job(dbp, j, now) catch { DkError { msg } => { s.status = msg } }
+}
+
+/// Indexes `s.root` to completion without returning to the event loop (headless renders).
+pub fn index_now(mut s: State, full: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if start_index(mut s, full) {
+        while step_index(mut s) {}
+    }
+}
+
+/// Loads the stored index of `s.root` if one exists; never creates or indexes anything.
+pub fn load_stored(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let root = s.root.trim().clone()
+    if root.is_empty() || !(std.sys.Fs.exists(root) ?? false) { return }
+    let dbp = bloodgraph.index.index_path_for(root)
+    s.index_path = dbp.clone()
+    if dbp.is_empty() || !(std.sys.Fs.exists(dbp) ?? false) { return }
+    let loaded = dk_load_graph(dbp) catch {
+        DkError { msg } => {
+            s.status = msg
+            return
+        }
+    }
+    if loaded.0.nodes.is_empty() { return }
+    s.loaded_root = root.clone()
+    s.status = "loaded stored index; press Index to refresh"
+    set_graph(mut s, loaded.0.clone(), loaded.1)
+    after_load(mut s)
+}
+
+/// Rules and git impact for the freshly loaded graph.
+pub fn after_load(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    load_rules(mut s)
+    refresh_git(mut s)
+}
+
+/// Validates `bloodgraph.yaml` from the repository root, when present.
+pub fn load_rules(mut s: State) needs { std.sys.Fs } {
+    s.violations = []
+    let rp = std.path.join(s.loaded_root, "bloodgraph.yaml")
+    let textopt: Option<str> = try std.sys.Fs.read_text(rp)
+    let .Some(text) = textopt else {
+        s.rules_note = "no bloodgraph.yaml in the repository root"
+        return
+    }
+    let rules = bloodgraph.parse_rules(text) catch {
+        bloodgraph.RuleError { line, msg } => {
+            s.rules_note = "bloodgraph.yaml:$line: $msg"
+            return
+        }
+    }
+    s.violations = bloodgraph.validate(s.graph, rules)
+    s.rules_note = "${rules.len()} rules from bloodgraph.yaml, ${s.violations.len()} violations"
+}
+
+/// Git working-tree changes of the loaded repository and their potential impact.
+pub fn refresh_git(mut s: State) needs { std.sys.Process } {
+    s.changed = []
+    s.impact = .None
+    let info = bloodgraph.index.git_status(s.loaded_root)
+    if !info.is_repo {
+        s.git_note = "not a git work tree (${info.error})"
+        return
+    }
+    let rel = bloodgraph.index.relative_to_scan(info.entries, info.prefix)
+    s.changed = bloodgraph.index.changed_paths(rel)
+    s.impact = .Some(bloodgraph.analyze_impact(s.graph, s.changed))
+    s.git_note = if info.error.is_empty() { "working tree on ${info.branch}" } else { "git: ${info.error}" }
+}

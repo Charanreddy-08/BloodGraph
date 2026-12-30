@@ -1,0 +1,436 @@
+namespace bloodgraph
+
+/// Graph of `n` File nodes `n0.ts`.. with one Imports edge per pair.
+priv fn al_t_graph(n: u64, edges: Vec<(u64, u64)>) -> Graph {
+    let g = Graph.new()
+    for i in 0..n {
+        let _ = g.add_node(.File, "file:n$i.ts", "n$i.ts", "n$i.ts")
+    }
+    for e in edges {
+        let _ = g.add_edge(Edge { from: e.0, to: e.1, kind: .Imports })
+    }
+    g
+}
+
+/// Whether some edge a->b with a kind in `mask` exists (self-loops included).
+priv fn al_t_has_edge(g: Graph, a: u64, b: u64, mask: u32) -> bool {
+    for eid in g.out_edges[a] {
+        let e = g.edges[eid]
+        if e.to == b && (kind_bit(e.kind) & mask) != 0u32 { return true }
+    }
+    false
+}
+
+/// Next LCG state.
+@overflow(wrap)
+priv fn al_t_next(x: u64) -> u64 { x * 6364136223846793005u64 + 1442695040888963407u64 }
+
+/// Random graph from `seed`: `n` nodes, `m` edge attempts (self-loops possible), plus some
+/// Calls edges that DEP masks must ignore.
+priv fn al_t_random(seed: u64, n: u64, m: u64) -> Graph {
+    let edges: Vec<(u64, u64)> = []
+    let x = al_t_next(seed + 17)
+    for _ in 0..m {
+        x = al_t_next(x)
+        let a = (x >> 33) % n
+        x = al_t_next(x)
+        let b = (x >> 33) % n
+        edges.push((a, b))
+    }
+    let g = al_t_graph(n, edges)
+    for i in 0..n {
+        x = al_t_next(x)
+        let _ = g.add_edge(Edge { from: i, to: (x >> 33) % n, kind: .Calls })
+    }
+    g
+}
+
+/// reach[a * n + b]: b reachable from a in one or more `mask` hops (fixed-point relaxation).
+priv fn al_t_closure(g: Graph, mask: u32) -> Vec<bool> {
+    let n = g.node_count()
+    let r = Vec.filled(n * n, false)
+    for e in g.edges {
+        if (kind_bit(e.kind) & mask) != 0u32 { r[e.from * n + e.to] = true }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for a in 0..n {
+            for b in 0..n {
+                if !r[a * n + b] { continue }
+                for c in 0..n {
+                    if r[b * n + c] && !r[a * n + c] {
+                        r[a * n + c] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+/// A cycle path is non-trivial, closed, uses real edges, and repeats no node except the ends.
+priv fn al_t_valid_cycle(g: Graph, p: Vec<u64>, mask: u32) -> bool {
+    if p.len() < 2 || p[0] != p[p.len() - 1] { return false }
+    for i in 0..p.len() - 1 {
+        if !al_t_has_edge(g, p[i], p[i + 1], mask) { return false }
+    }
+    let inner = p.slice(0, p.len() - 1)
+    let sorted = inner.clone()
+    sorted.sort()
+    sorted.dedup()
+    sorted.len() == inner.len()
+}
+
+test "algo: bfs visits in layers with depths and via" {
+    // 0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3, 3 -> 4
+    let g = al_t_graph(5, [(0u64, 2u64), (0u64, 1u64), (1u64, 3u64), (2u64, 3u64), (3u64, 4u64)])
+    let r = bfs(g, 0, DEP_EDGES, false, 0)
+    assert [x.node for x in r] == [0u64, 1, 2, 3, 4]
+    assert [x.depth for x in r] == [0u64, 1, 1, 2, 3]
+    assert r[0].via == 0 && r[3].via == 1 && r[4].via == 3
+}
+
+test "algo: bfs reverse follows incoming edges" {
+    let g = al_t_graph(5, [(0u64, 1u64), (1u64, 3u64), (2u64, 3u64), (3u64, 4u64)])
+    let r = bfs(g, 4, DEP_EDGES, true, 0)
+    assert [x.node for x in r] == [4u64, 3, 1, 2, 0]
+    assert [x.depth for x in r] == [0u64, 1, 2, 2, 3]
+}
+
+test "algo: bfs max_depth limits and zero means unlimited" {
+    let g = al_t_graph(4, [(0u64, 1u64), (1u64, 2u64), (2u64, 3u64)])
+    assert bfs(g, 0, DEP_EDGES, false, 1).len() == 2
+    assert bfs(g, 0, DEP_EDGES, false, 2).len() == 3
+    assert bfs(g, 0, DEP_EDGES, false, 0).len() == 4
+}
+
+test "algo: bfs terminates on cycles and self loops, ignores other kinds and bad start" {
+    let g = al_t_graph(3, [(0u64, 0u64), (0u64, 1u64), (1u64, 2u64), (2u64, 0u64)])
+    let _ = g.add_edge(Edge { from: 2, to: 1, kind: .Calls })
+    let r = bfs(g, 0, DEP_EDGES, false, 0)
+    assert [x.node for x in r] == [0u64, 1, 2]
+    assert bfs(g, 1, kind_bit(.Calls), false, 0).len() == 1
+    assert bfs(g, 2, kind_bit(.Calls), false, 0).len() == 2
+    assert bfs(g, 99, DEP_EDGES, false, 0).is_empty()
+}
+
+test "algo: bfs_multi gives distance to nearest start and dedups starts" {
+    let g = al_t_graph(6, [(0u64, 1u64), (1u64, 2u64), (2u64, 3u64), (5u64, 3u64), (3u64, 4u64)])
+    let r = bfs_multi(g, [5u64, 0, 5], DEP_EDGES, false, 0)
+    assert [x.node for x in r] == [5u64, 0, 3, 1, 4, 2]
+    assert [x.depth for x in r] == [0u64, 0, 1, 1, 2, 2]
+    assert r[2].via == 5
+}
+
+test "algo: dfs preorder smallest neighbour first" {
+    let g = al_t_graph(6, [(0u64, 3u64), (0u64, 1u64), (1u64, 2u64), (2u64, 0u64), (3u64, 4u64), (1u64, 4u64)])
+    assert dfs(g, 0, DEP_EDGES, false) == [0u64, 1, 2, 4, 3]
+    assert dfs(g, 4, DEP_EDGES, true) == [4u64, 1, 0, 2, 3]
+    assert dfs(g, 5, DEP_EDGES, false) == [5u64]
+    assert dfs(g, 7, DEP_EDGES, false).is_empty()
+}
+
+test "algo: transitive excludes start and is ascending" {
+    let g = al_t_graph(5, [(3u64, 1u64), (1u64, 0u64), (0u64, 3u64), (4u64, 3u64)])
+    assert transitive(g, 3, DEP_EDGES, false) == [0u64, 1]
+    assert transitive(g, 3, DEP_EDGES, true) == [0u64, 1, 4]
+    assert transitive(g, 2, DEP_EDGES, false).is_empty()
+}
+
+test "algo: path_to walks the bfs tree" {
+    let g = al_t_graph(5, [(0u64, 1u64), (1u64, 2u64), (2u64, 3u64)])
+    let r = bfs(g, 0, DEP_EDGES, false, 0)
+    assert path_to(r, 3) == [0u64, 1, 2, 3]
+    assert path_to(r, 0) == [0u64]
+    assert path_to(r, 4).is_empty()
+}
+
+test "algo: shortest_path none, self and deterministic ties" {
+    // two equal routes 0->1->3 and 0->2->3; the one through the smaller id wins
+    let g = al_t_graph(5, [(0u64, 2u64), (0u64, 1u64), (2u64, 3u64), (1u64, 3u64), (0u64, 4u64), (4u64, 3u64)])
+    assert shortest_path(g, 0, 3, DEP_EDGES) == .Some([0u64, 1, 3])
+    assert shortest_path(g, 2, 2, DEP_EDGES) == .Some([2u64])
+    assert shortest_path(g, 3, 0, DEP_EDGES) == .None
+    assert shortest_path(g, 0, 9, DEP_EDGES) == .None
+    assert shortest_path(g, 0, 3, kind_bit(.Calls)) == .None
+}
+
+test "algo: scc on known graph with nested cycles, self loop and singletons" {
+    // {0,1,2,3}: 0->1->2->0 nested with 1->3->1; {4} self loop; {5}; {6,7}
+    let g = al_t_graph(8, [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64), (1u64, 3u64), (3u64, 1u64), (3u64, 4u64), (4u64, 4u64), (4u64, 5u64), (7u64, 6u64), (6u64, 7u64), (5u64, 6u64)])
+    assert scc(g, DEP_EDGES) == [[0u64, 1, 2, 3], [4u64], [5u64], [6u64, 7]]
+    assert cycles(g, DEP_EDGES) == [[0u64, 1, 2, 3], [4u64], [6u64, 7]]
+    assert scc(g, kind_bit(.Calls)).len() == 8
+    assert scc(Graph.new(), DEP_EDGES).is_empty()
+}
+
+test "algo: cycle_path gives a closed simple cycle over real edges" {
+    let g = al_t_graph(6, [(0u64, 1u64), (1u64, 2u64), (2u64, 3u64), (3u64, 0u64), (2u64, 0u64), (4u64, 4u64)])
+    assert cycle_path(g, [0u64, 1, 2, 3], DEP_EDGES) == [0u64, 1, 2, 0]
+    assert cycle_path(g, [4u64], DEP_EDGES) == [4u64, 4]
+    assert cycle_path(g, [5u64], DEP_EDGES).is_empty()
+    assert cycle_path(g, [], DEP_EDGES).is_empty()
+    for c in cycles(g, DEP_EDGES) { assert al_t_valid_cycle(g, cycle_path(g, c, DEP_EDGES), DEP_EDGES) }
+}
+
+test "algo: topo_sort orders dependencies and rejects cycles" {
+    let g = al_t_graph(6, [(3u64, 1u64), (1u64, 0u64), (2u64, 0u64), (5u64, 4u64), (4u64, 5u64)])
+    assert topo_sort(g, DEP_EDGES, [0u64, 1, 2, 3]) == .Some([2u64, 3, 1, 0])
+    assert topo_sort(g, DEP_EDGES, [3u64, 0, 0]) == .Some([0u64, 3])
+    assert topo_sort(g, DEP_EDGES, [0u64, 1, 2, 3, 4, 5]) == .None
+    assert topo_sort(g, DEP_EDGES, []) == .Some([])
+    let s = al_t_graph(2, [(0u64, 0u64)])
+    assert topo_sort(s, DEP_EDGES, [0u64, 1]) == .None
+    assert topo_sort(s, kind_bit(.Calls), [0u64, 1]) == .Some([0u64, 1])
+}
+
+test "algo: fan in and out count distinct neighbours despite multi-edges" {
+    let g = al_t_graph(4, [(0u64, 1u64), (2u64, 1u64), (1u64, 3u64), (1u64, 1u64)])
+    let _ = g.add_edge(Edge { from: 0, to: 1, kind: .Imports, detail: "./b" })
+    let _ = g.add_edge(Edge { from: 0, to: 1, kind: .Exports, detail: "./b" })
+    let _ = g.add_edge(Edge { from: 3, to: 1, kind: .Calls })
+    assert g.in_edges[1].len() == 6
+    assert fan_in(g, 1, DEP_EDGES) == 2
+    assert fan_in(g, 1, ALL_EDGES) == 3
+    assert fan_out(g, 1, DEP_EDGES) == 1
+    assert fan_out(g, 0, DEP_EDGES) == 1
+    assert fan_in(g, 9, DEP_EDGES) == 0
+}
+
+test "algo: weak components ignore direction and stay inside the node set" {
+    let g = al_t_graph(7, [(1u64, 0u64), (2u64, 1u64), (4u64, 3u64), (5u64, 3u64), (6u64, 2u64)])
+    assert weak_components(g, DEP_EDGES, [0u64, 1, 2, 3, 4, 5, 6]) == [[0u64, 1, 2, 6], [3u64, 4, 5]]
+    assert weak_components(g, DEP_EDGES, [5u64, 0, 2, 3]) == [[0u64], [2u64], [3u64, 5]]
+    assert weak_components(g, DEP_EDGES, []).is_empty()
+}
+
+test "algo: dep_depth counts a cycle once and shares depth" {
+    // 0 -> {1,2 cycle} -> 3 -> 4; 5 isolated; 6 outside the set depends on 0
+    let g = al_t_graph(7, [(0u64, 1u64), (1u64, 2u64), (2u64, 1u64), (2u64, 3u64), (3u64, 4u64), (6u64, 0u64)])
+    let d = dep_depth(g, DEP_EDGES, [0u64, 1, 2, 3, 4, 5])
+    assert d == [3u64, 2, 2, 1, 0, 0, 0]
+    let partial = dep_depth(g, DEP_EDGES, [0u64, 1, 2])
+    assert partial == [1u64, 0, 0, 0, 0, 0, 0]
+}
+
+test "algo: group_files aggregates cross-group dependency edges" {
+    let g = Graph.new()
+    let a = g.add_node(.File, "file:a/b/x.ts", "x.ts", "a/b/x.ts")
+    let b = g.add_node(.File, "file:a/c/y.ts", "y.ts", "a/c/y.ts")
+    let c = g.add_node(.File, "file:a/b/z.ts", "z.ts", "a/b/z.ts")
+    let r = g.add_node(.File, "file:r.ts", "r.ts", "r.ts")
+    let ext = g.add_node(.External, "ext:react", "react", "")
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Imports })
+    let _ = g.add_edge(Edge { from: c, to: b, kind: .Imports })
+    let _ = g.add_edge(Edge { from: c, to: b, kind: .Exports })
+    let _ = g.add_edge(Edge { from: a, to: c, kind: .Imports })
+    let _ = g.add_edge(Edge { from: r, to: a, kind: .Imports })
+    let _ = g.add_edge(Edge { from: r, to: b, kind: .Calls })
+    let _ = g.add_edge(Edge { from: r, to: ext, kind: .Imports })
+    let two = group_files(g, 2)
+    let two_names: Vec<str> = [x.name.clone() for x in two.groups]
+    assert two_names == [".", "a/b", "a/c"]
+    assert two.groups[1].members == [a, c]
+    assert two.edges == [GroupEdge { from: 0, to: 1, count: 1 }, GroupEdge { from: 1, to: 2, count: 3 }]
+    assert two.group_of.lookup(r) == .Some(0u64) && two.group_of.lookup(ext) == .None
+    let one = group_files(g, 1)
+    let one_names: Vec<str> = [x.name.clone() for x in one.groups]
+    assert one_names == [".", "a"]
+    assert one.edges == [GroupEdge { from: 0, to: 1, count: 1 }]
+    let zero = group_files(g, 0)
+    assert zero.groups.len() == 1 && zero.edges.is_empty()
+    assert file_nodes(g) == [a, b, c, r]
+}
+
+test "algo: property scc partitions nodes and condensation is acyclic" (seed: u64) {
+    let n: u64 = 14
+    let g = al_t_random(seed, n, 22)
+    let reach = al_t_closure(g, DEP_EDGES)
+    let comps = scc(g, DEP_EDGES)
+    let comp_of = Vec.filled(n, 99u64)
+    let count: u64 = 0
+    for ci in 0..comps.len() {
+        let c = comps[ci]
+        let sorted = c.clone()
+        sorted.sort()
+        assert sorted == c
+        if ci > 0 { assert comps[ci - 1][0] < c[0] }
+        for v in c {
+            assert comp_of[v] == 99
+            comp_of[v] = ci
+            count += 1
+        }
+    }
+    assert count == n
+    for a in 0..n {
+        for b in 0..n {
+            if a == b { continue }
+            let same = reach[a * n + b] && reach[b * n + a]
+            assert same == (comp_of[a] == comp_of[b])
+        }
+    }
+    // a cross-component edge never goes back: no cycle in the condensation
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) != 0u32 && comp_of[e.from] != comp_of[e.to] { assert !reach[e.to * n + e.from] }
+    }
+}
+
+test "algo: property cycle_path valid for every cycle" (seed: u64) {
+    let g = al_t_random(seed, 12, 20)
+    let n = g.node_count()
+    let reach = al_t_closure(g, DEP_EDGES)
+    for c in cycles(g, DEP_EDGES) {
+        let p = cycle_path(g, c, DEP_EDGES)
+        assert al_t_valid_cycle(g, p, DEP_EDGES)
+        for v in p { assert c.contains(v) }
+    }
+    for v in 0..n {
+        let on_cycle = reach[v * n + v]
+        let found = (cycles(g, DEP_EDGES).any { c => c.contains(v) })
+        assert on_cycle == found
+    }
+}
+
+test "algo: property transitive equals naive reachability" (seed: u64) {
+    let n: u64 = 13
+    let g = al_t_random(seed, n, 20)
+    let reach = al_t_closure(g, DEP_EDGES)
+    for s in 0..n {
+        let fwd: Vec<u64> = [t for t in 0..n if t != s && reach[s * n + t]]
+        let back: Vec<u64> = [t for t in 0..n if t != s && reach[t * n + s]]
+        assert transitive(g, s, DEP_EDGES, false) == fwd
+        assert transitive(g, s, DEP_EDGES, true) == back
+    }
+}
+
+test "algo: property bfs depth equals shortest path length minus one" (seed: u64) {
+    let g = al_t_random(seed, 15, 25)
+    for s in 0..3u64 {
+        for r in bfs(g, s, DEP_EDGES, false, 0) {
+            let .Some(p) = shortest_path(g, s, r.node, DEP_EDGES) else {
+                assert false
+                continue
+            }
+            assert p.len() == r.depth + 1
+            assert p[0] == s && p[p.len() - 1] == r.node
+            for i in 0..p.len() - 1 { assert al_t_has_edge(g, p[i], p[i + 1], DEP_EDGES) }
+            assert dfs(g, s, DEP_EDGES, false).contains(r.node)
+        }
+    }
+}
+
+test "algo: property topo_sort valid exactly when acyclic" (seed: u64) {
+    let g = al_t_random(seed, 10, if seed % 2 == 0 { 6u64 } else { 14u64 })
+    let all: Vec<u64> = [i for i in 0..10u64]
+    let order = topo_sort(g, DEP_EDGES, all)
+    assert order.is_some() == cycles(g, DEP_EDGES).is_empty()
+    if order is .Some(o) {
+        assert o.len() == 10
+        let pos = Vec.filled(10, 0u64)
+        for i in 0..o.len() { pos[o[i]] = i }
+        for e in g.edges {
+            if (kind_bit(e.kind) & DEP_EDGES) != 0u32 { assert pos[e.from] < pos[e.to] }
+        }
+    }
+}
+
+test "algo: property dep_depth bounds every edge" (seed: u64) {
+    let g = al_t_random(seed, 12, 18)
+    let all: Vec<u64> = [i for i in 0..12u64]
+    let d = dep_depth(g, DEP_EDGES, all)
+    let comps = scc(g, DEP_EDGES)
+    for c in comps {
+        for v in c { assert d[v] == d[c[0]] }
+    }
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) == 0u32 { continue }
+        let same = (comps.any { c => c.contains(e.from) && c.contains(e.to) })
+        if same { assert d[e.from] == d[e.to] } else { assert d[e.from] >= d[e.to] + 1 }
+    }
+}
+
+@timeout(ms: 10000)
+test "algo: performance 5000 nodes 20000 edges" {
+    let n: u64 = 5000
+    let edges: Vec<(u64, u64)> = []
+    let x: u64 = 12345
+    for i in 0..n {
+        // a long chain keeps a deep DFS and a deep condensation
+        if i + 1 < n { edges.push((i, i + 1)) }
+    }
+    for _ in 0..15001u64 {
+        x = al_t_next(x)
+        let a = (x >> 33) % n
+        x = al_t_next(x)
+        edges.push((a, (x >> 33) % n))
+    }
+    let g = al_t_graph(n, edges)
+    assert g.edge_count() > 19000
+    let comps = scc(g, DEP_EDGES)
+    let total: u64 = 0
+    for c in comps { total += c.len() }
+    assert total == n
+    assert bfs(g, 0, DEP_EDGES, false, 0).len() == n
+    let all: Vec<u64> = [i for i in 0..n]
+    let d = dep_depth(g, DEP_EDGES, all)
+    assert d.len() == n
+}
+
+test "algo: review malformed ids are ignored rather than trapping" {
+    let g = al_t_graph(3, [(0u64, 1u64), (1u64, 2u64)])
+    assert [r.node for r in bfs_multi(g, [7u64, 2, 99], DEP_EDGES, true, 0)] == [2u64, 1, 0]
+    assert topo_sort(g, DEP_EDGES, [2u64, 50, 0, 1]) == .Some([0u64, 1, 2])
+    assert dep_depth(g, DEP_EDGES, [0u64, 1, 2, 9]) == [2u64, 1, 0]
+    assert weak_components(g, DEP_EDGES, [8u64, 2]) == [[2u64]]
+    assert cycle_path(g, [9u64, 1], DEP_EDGES).is_empty()
+    assert fan_out(g, 3, DEP_EDGES) == 0
+}
+
+test "algo: review cycle_path with duplicated or non-strong components" {
+    // 0 <-> 1, 0 self-loop, 2 -> 0 (2 is not on a cycle)
+    let g = al_t_graph(3, [(0u64, 1u64), (1u64, 0u64), (0u64, 0u64), (2u64, 0u64)])
+    assert cycle_path(g, [0u64, 0], DEP_EDGES) == [0u64, 0]
+    assert cycle_path(g, [1u64, 0], DEP_EDGES) == [0u64, 1, 0]
+    assert cycle_path(g, [2u64, 0], DEP_EDGES) == [0u64, 0]
+    assert cycle_path(g, [2u64, 1], DEP_EDGES).is_empty()
+    assert cycles(g, DEP_EDGES) == [[0u64, 1]]
+}
+
+test "algo: review group_files handles odd paths and many groups" {
+    let g = Graph.new()
+    let empty = g.add_node(.File, "file:", "", "")
+    let deep = g.add_node(.File, "file:a/b/c/d.ts", "d.ts", "a/b/c/d.ts")
+    let _ = g.add_edge(Edge { from: deep, to: empty, kind: .Imports })
+    let gr = group_files(g, 9)
+    let names: Vec<str> = [x.name.clone() for x in gr.groups]
+    assert names == [".", "a/b/c"]
+    assert gr.edges == [GroupEdge { from: 1, to: 0, count: 1 }]
+    // 3000 single-file directories in a chain: edges stay linear in size
+    let big = Graph.new()
+    for i in 0..3000u64 {
+        let _ = big.add_node(.File, "file:d$i/x.ts", "x.ts", "d$i/x.ts")
+    }
+    for i in 0..2999u64 {
+        let _ = big.add_edge(Edge { from: i + 1, to: i, kind: .Imports })
+    }
+    let bg = group_files(big, 1)
+    assert bg.groups.len() == 3000 && bg.edges.len() == 2999
+    for i in 1..bg.edges.len() {
+        let p = bg.edges[i - 1]
+        let q = bg.edges[i]
+        assert p.from < q.from || (p.from == q.from && p.to < q.to)
+    }
+}
+
+@timeout(ms: 10000)
+test "algo: review dfs and dep_depth on a 20000 node chain do not recurse" {
+    let n: u64 = 20000
+    let edges: Vec<(u64, u64)> = [(i, i + 1) for i in 0..n - 1]
+    let g = al_t_graph(n, edges)
+    assert dfs(g, 0, DEP_EDGES, false).len() == n
+    let all: Vec<u64> = [i for i in 0..n]
+    assert dep_depth(g, DEP_EDGES, all)[0] == n - 1
+    assert scc(g, DEP_EDGES).len() == n
+}

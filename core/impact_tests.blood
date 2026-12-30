@@ -1,0 +1,93 @@
+namespace bloodgraph
+
+/// Each consecutive pair (p[i], p[i+1]) is "p[i+1] depends on p[i]" between File nodes.
+priv fn al_t_valid_impact_path(g: Graph, p: Vec<u64>) -> bool {
+    for i in 0..p.len() - 1 {
+        if !al_t_has_edge(g, p[i + 1], p[i], DEP_EDGES) || g.nodes[p[i]].kind != .File { return false }
+    }
+    true
+}
+
+test "algo: impact splits direct and transitive with paths and missing" {
+    // b imports a, c imports b, d imports a and c; a service depends on a (not a file)
+    let g = Graph.new()
+    let a = al_t_file(mut g, "a.ts")
+    let b = al_t_file(mut g, "b.ts")
+    let c = al_t_file(mut g, "c.ts")
+    let d = al_t_file(mut g, "d.ts")
+    let e = al_t_file(mut g, "e.ts")
+    let svc = g.add_node(.Service, "svc:api", "api", "")
+    al_t_dep(mut g, b, a, .Imports, .Resolved, "./a", 1u32)
+    al_t_dep(mut g, c, b, .Imports, .Resolved, "./b", 1u32)
+    al_t_dep(mut g, d, a, .Imports, .Resolved, "./a", 1u32)
+    al_t_dep(mut g, d, c, .Imports, .Resolved, "./c", 2u32)
+    al_t_dep(mut g, e, d, .Calls, .Resolved, "x", 2u32)
+    al_t_dep(mut g, svc, a, .DependsOn, .Resolved, "", 0u32)
+    let imp = analyze_impact(g, ["a.ts", "gone.ts", "a.ts", "README.md", "gone.ts"])
+    assert imp.changed == [a]
+    assert imp.missing == ["README.md", "gone.ts"]
+    assert imp.direct == [b, d]
+    assert imp.transitive == [c]
+    assert imp.paths == [ImpactPath { target: b, path: [a, b] }, ImpactPath { target: c, path: [a, b, c] }, ImpactPath { target: d, path: [a, d] }]
+}
+
+test "algo: impact excludes changed files and terminates on cycles" {
+    let g = Graph.new()
+    let x = al_t_file(mut g, "x.ts")
+    let y = al_t_file(mut g, "y.ts")
+    let z = al_t_file(mut g, "z.ts")
+    al_t_dep(mut g, x, y, .Imports, .Resolved, "./y", 1u32)
+    al_t_dep(mut g, y, x, .Imports, .Resolved, "./x", 1u32)
+    al_t_dep(mut g, z, y, .Imports, .Resolved, "./y", 1u32)
+    al_t_dep(mut g, z, z, .Imports, .Resolved, "./z", 1u32)
+    let imp = analyze_impact(g, ["x.ts"])
+    assert imp.direct == [y] && imp.transitive == [z]
+    assert imp.paths[1].path == [x, y, z]
+    let both = analyze_impact(g, ["y.ts", "x.ts"])
+    assert both.changed == [x, y] && both.direct == [z] && both.transitive.is_empty()
+    let none = analyze_impact(g, [])
+    assert none.changed.is_empty() && none.direct.is_empty() && none.paths.is_empty()
+}
+
+test "algo: property impact equals naive reverse reachability minus changed" (seed: u64) {
+    let n: u64 = 12
+    let g = al_t_random(seed, n, 18)
+    let reach = al_t_closure(g, DEP_EDGES)
+    let paths: Vec<str> = []
+    let x = al_t_next(seed + 99)
+    for _ in 0..3u64 {
+        x = al_t_next(x)
+        paths.push("n${(x >> 33) % n}.ts")
+    }
+    paths.push("nope.ts")
+    let imp = analyze_impact(g, paths)
+    assert imp.missing == ["nope.ts"]
+    let expect: Vec<u64> = []
+    for t in 0..n {
+        if imp.changed.contains(t) { continue }
+        if (imp.changed.any { c => reach[t * n + c] }) { expect.push(t) }
+    }
+    let got = imp.direct.clone()
+    got.append_copy(imp.transitive)
+    got.sort()
+    assert got == expect
+    assert [p.target for p in imp.paths] == expect
+    for p in imp.paths {
+        assert imp.changed.contains(p.path[0]) && p.path[p.path.len() - 1] == p.target
+        assert al_t_valid_impact_path(g, p.path)
+        assert (p.path.len() == 2) == imp.direct.contains(p.target)
+    }
+}
+
+@timeout(ms: 10000)
+test "algo: review impact on a long import chain stays fast" {
+    let g = Graph.new()
+    let n: u64 = 3000
+    for i in 0..n {
+        let _ = al_t_file(mut g, "f$i.ts")
+    }
+    for i in 0..n - 1 { al_t_dep(mut g, i + 1, i, .Imports, .Resolved, "./f", 1u32) }
+    let imp = analyze_impact(g, ["f0.ts"])
+    assert imp.direct == [1u64] && imp.transitive.len() == n - 2
+    assert imp.paths[n - 2].path.len() == n
+}

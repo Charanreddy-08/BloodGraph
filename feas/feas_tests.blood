@@ -1,0 +1,23 @@
+namespace feas
+
+test "canvas input drives selection, drag, pan and zoom" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(64, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let gy = w.rect_of(ui.key("root").child("graph")).unwrap_or(ui.Rect.new(0.0, 0.0, 0.0, 0.0)).y
+    w.input_with(mut s, .Down { x: 100.0, y: gy + 70.0 }, draw, on)
+    assert s.selected == 0
+    w.input_with(mut s, .Move { x: 150.0, y: gy + 90.0 }, draw, on)
+    w.input_with(mut s, .Up { x: 150.0, y: gy + 90.0 }, draw, on)
+    assert s.pos[0].x == 130.0 && s.pos[0].y == 80.0
+    w.input_with(mut s, .Down { x: 700.0, y: gy + 500.0 }, draw, on)
+    assert s.selected == -1
+    w.input_with(mut s, .Move { x: 710.0, y: gy + 520.0 }, draw, on)
+    w.input_with(mut s, .Up { x: 710.0, y: gy + 520.0 }, draw, on)
+    assert s.ox == 10.0 && s.oy == 20.0
+    w.input_with(mut s, .Wheel { x: 300.0, y: gy + 300.0, dy: 40.0 }, draw, on)
+    assert s.zoom > 1.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert sh.strokes > 0
+}

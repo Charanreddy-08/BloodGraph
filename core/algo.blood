@@ -1,0 +1,455 @@
+/// Graph algorithms over `Graph`: traversal, shortest paths, strongly connected components,
+/// cycles, topological order, fan in/out, weak components, dependency depth and directory grouping.
+/// Everything is iterative (no recursion depth limits) and deterministic: neighbours are visited in
+/// ascending id order and results are sorted as documented. Self-loop edges are ignored by
+/// traversal (they never reach a new node) but are reported by `cycles` and `cycle_path`.
+namespace bloodgraph
+
+/// One node reached by a breadth-first search.
+@derive(Copy, Eq, Show)
+pub struct Reach {
+    pub node: u64
+    /// Hops from the nearest start node.
+    pub depth: u64
+    /// BFS-tree predecessor; a start node's `via` is itself.
+    pub via: u64
+}
+
+const AL_UNSET: u64 = 18446744073709551615u64
+
+/// Distinct neighbours of `n` along `mask` edges (incoming when `reverse`), ascending, no self.
+priv fn al_neighbors(g: Graph, n: u64, mask: u32, reverse: bool) -> Vec<u64> {
+    let out = if reverse { g.sources(n, mask) } else { g.targets(n, mask) }
+    out.sort()
+    out
+}
+
+/// Membership vector over all node ids for `nodes` (ids out of range are ignored).
+priv fn al_member_set(g: Graph, nodes: Vec<u64>) -> Vec<bool> {
+    let inset = Vec.filled(g.node_count(), false)
+    for n in nodes {
+        if n < inset.len() { inset[n] = true }
+    }
+    inset
+}
+
+/// Whether `n` has an edge to itself whose kind is in `mask`.
+priv fn al_has_self_loop(g: Graph, n: u64, mask: u32) -> bool {
+    for eid in g.out_edges[n] {
+        let e = g.edges[eid]
+        if e.to == n && (kind_bit(e.kind) & mask) != 0u32 { return true }
+    }
+    false
+}
+
+/// BFS from several starts, visiting only nodes with `allowed[n]`. Starts that are out of range,
+/// not allowed or repeated are skipped.
+priv fn al_bfs_in(g: Graph, starts: Vec<u64>, mask: u32, reverse: bool, max_depth: u64, allowed: Vec<bool>) -> Vec<Reach> {
+    let seen = Vec.filled(g.node_count(), false)
+    let out: Vec<Reach> = []
+    for s in starts {
+        if s < seen.len() && allowed[s] && !seen[s] {
+            seen[s] = true
+            out.push(Reach { node: s, depth: 0, via: s })
+        }
+    }
+    let head: u64 = 0
+    while head < out.len() {
+        let cur = out[head]
+        head += 1
+        if max_depth != 0 && cur.depth >= max_depth { continue }
+        for w in al_neighbors(g, cur.node, mask, reverse) {
+            if allowed[w] && !seen[w] {
+                seen[w] = true
+                out.push(Reach { node: w, depth: cur.depth + 1, via: cur.node })
+            }
+        }
+    }
+    out
+}
+
+/// Breadth-first search from `start` along `mask` edges (incoming edges when `reverse`), in visit
+/// order with `start` first at depth 0. `max_depth == 0` means unlimited. Empty if `start` is not a node.
+pub fn bfs(g: Graph, start: u64, mask: u32, reverse: bool, max_depth: u64) -> Vec<Reach> {
+    bfs_multi(g, [start], mask, reverse, max_depth)
+}
+
+/// Breadth-first search from all `starts` at once (each at depth 0, deduplicated, in the given
+/// order); every other node gets its distance to the nearest start.
+pub fn bfs_multi(g: Graph, starts: Vec<u64>, mask: u32, reverse: bool, max_depth: u64) -> Vec<Reach> {
+    al_bfs_in(g, starts, mask, reverse, max_depth, Vec.filled(g.node_count(), true))
+}
+
+/// Depth-first preorder from `start` (smallest neighbour first). Empty if `start` is not a node.
+pub fn dfs(g: Graph, start: u64, mask: u32, reverse: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if start >= g.node_count() { return out }
+    let seen = Vec.filled(g.node_count(), false)
+    let stack: Vec<u64> = [start]
+    while stack.len() > 0 {
+        let v = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if seen[v] { continue }
+        seen[v] = true
+        out.push(v)
+        let next = al_neighbors(g, v, mask, reverse)
+        next.reverse()
+        for w in next {
+            if !seen[w] { stack.push(w) }
+        }
+    }
+    out
+}
+
+/// Every node reachable from `start` (excluding `start` itself), ascending.
+pub fn transitive(g: Graph, start: u64, mask: u32, reverse: bool) -> Vec<u64> {
+    let out = [r.node for r in bfs(g, start, mask, reverse, 0) if r.node != start]
+    out.sort()
+    out
+}
+
+/// Predecessor map node -> via of a BFS result.
+priv fn al_via_map(reach: Vec<Reach>) -> Map<u64, u64> {
+    let via: Map<u64, u64> = Map.new()
+    for r in reach { via.insert(r.node, r.via) }
+    via
+}
+
+/// Path start..target through a predecessor map; empty if target is absent.
+priv fn al_path_via(via: Map<u64, u64>, target: u64) -> Vec<u64> {
+    let path: Vec<u64> = []
+    if !via.contains(target) { return path }
+    let cur = target
+    path.push(cur)
+    // A BFS tree has at most via.len() levels; the bound guards against hand-made inconsistent input.
+    while path.len() <= via.len() {
+        let p = via.lookup(cur) ?? cur
+        if p == cur { break }
+        path.push(p)
+        cur = p
+    }
+    path.reverse()
+    path
+}
+
+/// Path from the BFS start to `target` following `via` links (start first, target last);
+/// empty if `target` was not reached.
+pub fn path_to(reach: Vec<Reach>, target: u64) -> Vec<u64> {
+    al_path_via(al_via_map(reach), target)
+}
+
+/// A shortest path `from`..`to` along forward `mask` edges, endpoints included. Among equally short
+/// paths the one through smaller ids is chosen. `from == to` gives `[from]`; `.None` if unreachable.
+pub fn shortest_path(g: Graph, from: u64, to: u64, mask: u32) -> Option<Vec<u64>> {
+    if from >= g.node_count() || to >= g.node_count() { return .None }
+    let path = path_to(bfs(g, from, mask, false, 0), to)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Iterative Tarjan over nodes with `inset[n]`, using only edges between such nodes. Components
+/// come out in Tarjan emission order: every component after all components it can reach.
+/// Members are ascending.
+priv fn al_scc_in(g: Graph, mask: u32, inset: Vec<bool>) -> Vec<Vec<u64>> {
+    let n = g.node_count()
+    let adj: Vec<Vec<u64>> = []
+    for v in 0..n {
+        if inset[v] { adj.push([w for w in al_neighbors(g, v, mask, false) if inset[w]]) } else { adj.push([]) }
+    }
+    let index = Vec.filled(n, AL_UNSET)
+    let low = Vec.filled(n, 0u64)
+    let on_stack = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    let comps: Vec<Vec<u64>> = []
+    let next: u64 = 0
+    let calls: Vec<u64> = []
+    let pos: Vec<u64> = []
+    for root in 0..n {
+        if !inset[root] || index[root] != AL_UNSET { continue }
+        index[root] = next
+        low[root] = next
+        next += 1
+        stack.push(root)
+        on_stack[root] = true
+        calls.push(root)
+        pos.push(0)
+        while calls.len() > 0 {
+            let top = calls.len() - 1
+            let v = calls[top]
+            let p = pos[top]
+            if p < adj[v].len() {
+                pos[top] = p + 1
+                let w = adj[v][p]
+                if index[w] == AL_UNSET {
+                    index[w] = next
+                    low[w] = next
+                    next += 1
+                    stack.push(w)
+                    on_stack[w] = true
+                    calls.push(w)
+                    pos.push(0)
+                } else if on_stack[w] && index[w] < low[v] {
+                    low[v] = index[w]
+                }
+                continue
+            }
+            calls.truncate(top)
+            pos.truncate(top)
+            if top > 0 {
+                let u = calls[top - 1]
+                if low[v] < low[u] { low[u] = low[v] }
+            }
+            if low[v] == index[v] {
+                let comp: Vec<u64> = []
+                loop {
+                    let w = stack[stack.len() - 1]
+                    stack.truncate(stack.len() - 1)
+                    on_stack[w] = false
+                    comp.push(w)
+                    if w == v { break }
+                }
+                comp.sort()
+                comps.push(comp)
+            }
+        }
+    }
+    comps
+}
+
+/// Components ordered by smallest member.
+priv fn al_sort_comps(mut comps: Vec<Vec<u64>>) {
+    comps.sort_by { a, b => a[0].cmp(b[0]) }
+}
+
+/// Strongly connected components of the whole graph along `mask` edges (every node appears in
+/// exactly one component). Members ascending; components ordered by smallest member.
+pub fn scc(g: Graph, mask: u32) -> Vec<Vec<u64>> {
+    let comps = al_scc_in(g, mask, Vec.filled(g.node_count(), true))
+    al_sort_comps(mut comps)
+    comps
+}
+
+/// `cycles` restricted to the nodes with `inset[n]`.
+priv fn al_cycles_in(g: Graph, mask: u32, inset: Vec<bool>) -> Vec<Vec<u64>> {
+    let comps: Vec<Vec<u64>> = []
+    for c in move al_scc_in(g, mask, inset) {
+        if c.len() > 1 || al_has_self_loop(g, c[0], mask) { comps.push(move c) }
+    }
+    al_sort_comps(mut comps)
+    comps
+}
+
+/// Strongly connected components that contain a cycle: more than one member, or a single node
+/// with a self-loop edge in `mask`. Same ordering as `scc`.
+pub fn cycles(g: Graph, mask: u32) -> Vec<Vec<u64>> {
+    al_cycles_in(g, mask, Vec.filled(g.node_count(), true))
+}
+
+/// One simple cycle inside `comp` along `mask` edges, as a node list whose first and last element
+/// are the same: the shortest cycle through the smallest member. A self-loop gives `[n, n]`.
+/// Empty if `comp` holds no cycle (e.g. it is not strongly connected).
+pub fn cycle_path(g: Graph, comp: Vec<u64>, mask: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if comp.is_empty() { return out }
+    let start = comp[0]
+    for c in comp {
+        if c < start { start = c }
+    }
+    if start >= g.node_count() { return out }
+    if comp.len() == 1 {
+        if al_has_self_loop(g, start, mask) { return [start, start] }
+        return out
+    }
+    let inset = al_member_set(g, comp)
+    let reach = al_bfs_in(g, [start], mask, false, 0, inset)
+    for r in reach {
+        if r.node != start && (al_neighbors(g, r.node, mask, false).contains(start)) {
+            let path = path_to(reach, r.node)
+            path.push(start)
+            return path
+        }
+    }
+    // No longer cycle through `start` (e.g. `comp` lists it twice): a self-loop is still a cycle.
+    if al_has_self_loop(g, start, mask) { return [start, start] }
+    out
+}
+
+/// Kahn's algorithm over `nodes` (duplicates ignored), using only edges between them. For every
+/// such edge a->b, a comes before b; among ready nodes the smallest id goes first. `.None` if the
+/// subgraph has a cycle (including a self-loop).
+pub fn topo_sort(g: Graph, mask: u32, nodes: Vec<u64>) -> Option<Vec<u64>> {
+    let inset = al_member_set(g, nodes)
+    let indeg = Vec.filled(g.node_count(), 0u64)
+    let count: u64 = 0
+    for v in 0..g.node_count() {
+        if !inset[v] { continue }
+        count += 1
+        if al_has_self_loop(g, v, mask) { return .None }
+        for w in al_neighbors(g, v, mask, false) {
+            if inset[w] { indeg[w] += 1 }
+        }
+    }
+    // BinaryHeap is a max-heap: store MAX - id so the smallest id pops first.
+    let ready: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    for v in 0..g.node_count() {
+        if inset[v] && indeg[v] == 0 { ready.push(AL_UNSET - v) }
+    }
+    let out: Vec<u64> = []
+    while ready.pop() is .Some(k) {
+        let v = AL_UNSET - k
+        out.push(v)
+        for w in al_neighbors(g, v, mask, false) {
+            if inset[w] {
+                indeg[w] -= 1
+                if indeg[w] == 0 { ready.push(AL_UNSET - w) }
+            }
+        }
+    }
+    if out.len() == count { .Some(out) } else { .None }
+}
+
+/// Number of distinct nodes with a `mask` edge into `n` (self excluded; parallel edges count once).
+pub fn fan_in(g: Graph, n: u64, mask: u32) -> u64 {
+    if n >= g.node_count() { return 0 }
+    g.sources(n, mask).len()
+}
+
+/// Number of distinct nodes `n` has a `mask` edge to (self excluded; parallel edges count once).
+pub fn fan_out(g: Graph, n: u64, mask: u32) -> u64 {
+    if n >= g.node_count() { return 0 }
+    g.targets(n, mask).len()
+}
+
+/// Weakly connected components of the subgraph induced by `nodes` (edge direction ignored).
+/// Members ascending; components ordered by smallest member.
+pub fn weak_components(g: Graph, mask: u32, nodes: Vec<u64>) -> Vec<Vec<u64>> {
+    let inset = al_member_set(g, nodes)
+    let seen = Vec.filled(g.node_count(), false)
+    let comps: Vec<Vec<u64>> = []
+    for root in 0..g.node_count() {
+        if !inset[root] || seen[root] { continue }
+        seen[root] = true
+        let comp: Vec<u64> = [root]
+        let head: u64 = 0
+        while head < comp.len() {
+            let v = comp[head]
+            head += 1
+            let near = g.targets(v, mask)
+            near.append_move(g.sources(v, mask))
+            for w in near {
+                if inset[w] && !seen[w] {
+                    seen[w] = true
+                    comp.push(w)
+                }
+            }
+        }
+        comp.sort()
+        comps.push(comp)
+    }
+    comps
+}
+
+/// Longest chain of dependency hops from each node along `mask` edges, staying inside `nodes`.
+/// Computed on the SCC condensation, so a cycle counts once and its members share a depth.
+/// Indexed by node id (length `node_count`); 0 outside `nodes` or for nodes without dependencies.
+pub fn dep_depth(g: Graph, mask: u32, nodes: Vec<u64>) -> Vec<u64> {
+    let inset = al_member_set(g, nodes)
+    let depth = Vec.filled(g.node_count(), 0u64)
+    let comps = al_scc_in(g, mask, inset)
+    let comp_of = Vec.filled(g.node_count(), AL_UNSET)
+    for ci in 0..comps.len() {
+        for v in comps[ci] { comp_of[v] = ci }
+    }
+    // Emission order puts every component after the components it reaches, so their depths are final.
+    for ci in 0..comps.len() {
+        let best: u64 = 0
+        for v in comps[ci] {
+            for w in al_neighbors(g, v, mask, false) {
+                if inset[w] && comp_of[w] != ci && depth[w] + 1 > best { best = depth[w] + 1 }
+            }
+        }
+        for v in comps[ci] { depth[v] = best }
+    }
+    depth
+}
+
+/// A named set of nodes.
+@derive(Eq, Show)
+pub struct Group {
+    pub name: str
+    /// Node ids, ascending.
+    pub members: Vec<u64>
+}
+
+/// Number of dependency edges from group `from` to group `to` (indices into `Grouping.groups`).
+@derive(Copy, Eq, Show)
+pub struct GroupEdge {
+    pub from: u64
+    pub to: u64
+    pub count: u64
+}
+
+/// Files grouped by directory prefix with aggregated cross-group dependency edges.
+pub struct Grouping {
+    /// Sorted by name.
+    pub groups: Vec<Group>
+    /// Sorted by (from, to).
+    pub edges: Vec<GroupEdge>
+    /// File node id -> index into `groups`.
+    pub group_of: Map<u64, u64>
+}
+
+/// All File node ids, ascending.
+pub fn file_nodes(g: Graph) -> Vec<u64> { g.of_kind(.File) }
+
+/// The first `levels` directory segments of a `/`-separated path, or "." if it has none.
+priv fn al_dir_prefix(path: str, levels: u64) -> str {
+    let parts = path.split("/")
+    let dirs = parts.len() - 1
+    let take = if levels < dirs { levels } else { dirs }
+    if take == 0 { return "." }
+    std.text.join(parts.slice(0, take), "/")
+}
+
+/// Groups File nodes by the first `levels` directory segments of their path ("." for files at the
+/// root, or for every file when `levels == 0`). Edges count every `DEP_EDGES` edge (parallel edges
+/// included) between files of different groups.
+pub fn group_files(g: Graph, levels: u64) -> Grouping {
+    let files = file_nodes(g)
+    let names: Vec<str> = []
+    for f in files { names.push(al_dir_prefix(g.nodes[f].path, levels)) }
+    let sorted = names.clone()
+    sorted.sort()
+    sorted.dedup()
+    let index: Map<str, u64> = Map.new()
+    for i in 0..sorted.len() { index.insert(sorted[i].clone(), i) }
+    let members: Vec<Vec<u64>> = [[] for _ in sorted]
+    let group_of: Map<u64, u64> = Map.new()
+    for i in 0..files.len() {
+        let gi = index.lookup(names[i]) ?? 0
+        members[gi].push(files[i])
+        group_of.insert(files[i], gi)
+    }
+    // One pair key per cross-group edge, sorted and run-length counted: O(E log E), no G*G table.
+    let pairs: Vec<u64> = []
+    for e in g.edges {
+        if (kind_bit(e.kind) & DEP_EDGES) == 0u32 { continue }
+        let .Some(a) = group_of.lookup(e.from) else { continue }
+        let .Some(b) = group_of.lookup(e.to) else { continue }
+        if a != b { pairs.push(a * sorted.len() + b) }
+    }
+    pairs.sort()
+    let edges: Vec<GroupEdge> = []
+    for k in pairs {
+        let from = k / sorted.len()
+        let to = k % sorted.len()
+        let last = edges.len()
+        if last > 0 && edges[last - 1].from == from && edges[last - 1].to == to {
+            edges[last - 1].count += 1
+        } else {
+            edges.push(GroupEdge { from, to, count: 1 })
+        }
+    }
+    let groups: Vec<Group> = []
+    for i in 0..sorted.len() { groups.push(Group { name: sorted[i].clone(), members: members[i].clone() }) }
+    Grouping { groups, edges, group_of }
+}

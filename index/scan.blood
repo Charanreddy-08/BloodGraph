@@ -1,0 +1,237 @@
+/// Repository scanning: finds the JS/TS source files of a checkout (honouring ignore rules and
+/// size/binary limits), reads them, fingerprints their text and diffs file records between runs.
+namespace bloodgraph.index
+
+/// What `scan` walks and what it leaves out.
+pub struct ScanOptions {
+    /// Extra gitignore-style globs to exclude, on top of the built-in excluded directories.
+    pub ignore: Vec<str> = []
+    /// Source files larger than this are skipped (reason `"too large"`).
+    pub max_file_bytes: u64 = 1048576u64
+    /// Walk hidden files and directories (names starting with `.`).
+    pub include_hidden: bool = false
+    /// Apply `.gitignore`, `.ignore` and `.git/info/exclude` rules, also outside a git checkout.
+    pub respect_gitignore: bool = true
+}
+
+/// One source file the scan accepted.
+@derive(Eq, Show)
+pub struct ScannedFile {
+    /// Repository-relative path with `/` separators.
+    pub path: str
+    pub lang: bloodgraph.Lang
+    pub size: u64
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime_ns: i64
+}
+
+/// A source file the scan saw but will not parse, and why.
+@derive(Eq, Show)
+pub struct Skipped {
+    pub path: str
+    pub reason: str
+}
+
+/// Everything one `scan` found. All path lists are repository-relative and sorted.
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub root: str
+    pub files: Vec<ScannedFile>
+    pub skipped: Vec<Skipped>
+    /// Every regular file seen after ignore rules and excluded names, source or not.
+    pub total_files: u64
+    /// Non-source files module resolution may need: every `*.json` (including `package.json`
+    /// and `tsconfig*.json`).
+    pub extra_files: Vec<str>
+    /// Walk and stat problems; they never stop the scan.
+    pub errors: Vec<str>
+}
+
+/// How many leading bytes are checked for a NUL when deciding that a file is binary.
+const IX_BINARY_PROBE: u64 = 8192u64
+
+/// Directory names never descended into, wherever they appear.
+priv fn ix_excluded_dirs() -> Vec<str> {
+    [
+        "node_modules", ".git", "dist", "build", "out", "coverage", ".next", ".nuxt", ".turbo",
+        ".cache", "vendor", "bower_components", ".yarn", ".pnpm-store",
+    ]
+}
+
+/// Generated or bundled files that are never worth indexing.
+priv fn ix_excluded_file(name: str) -> bool {
+    name.ends_with(".min.js") || name.ends_with(".bundle.js") || name.ends_with(".map")
+        || name.ends_with(".lock") || name.contains(".generated.")
+}
+
+/// The last `/`-separated segment of `rel`.
+priv fn ix_base_name(rel: str) -> str {
+    let parts = rel.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a NUL byte occurs in the first `IX_BINARY_PROBE` bytes.
+priv fn ix_looks_binary(bytes: Vec<u8>) -> bool {
+    let n = std.num.min(bytes.len(), IX_BINARY_PROBE)
+    for i in 0..n {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+/// Walks `root` and classifies every regular file. Symlinks are never followed or reported.
+/// Excluded: the built-in directories (`node_modules`, `.git`, `dist`, `build`, `out`, `coverage`,
+/// `.next`, `.nuxt`, `.turbo`, `.cache`, `vendor`, `bower_components`, `.yarn`, `.pnpm-store`),
+/// `opts.ignore` globs, ignore files (when `respect_gitignore`), hidden entries (unless
+/// `include_hidden`) and `*.min.js`, `*.bundle.js`, `*.map`, `*.lock`, `*.generated.*` files.
+/// A source file (`bloodgraph.lang_for_path`) is skipped when larger than `max_file_bytes` or
+/// when it has a NUL byte in its first 8 KiB. Only accepted-size source files are read.
+/// The user's global git ignore is deliberately not read, so results depend only on the tree.
+pub fn scan(root: str, opts: ScanOptions) -> ScanResult needs { std.sys.Fs } {
+    let excludes: Vec<walk.Glob> = []
+    for d in ix_excluded_dirs() { excludes.push(walk.Glob.parse("$d/")) }
+    for g in opts.ignore { excludes.push(walk.Glob.parse(g)) }
+    let wo = walk.Options.from_strs([root.clone()])
+    wo.hidden = opts.include_hidden
+    wo.no_ignore = !opts.respect_gitignore
+    wo.gitignore = if opts.respect_gitignore { walk.GitIgnorePolicy.Always } else { walk.GitIgnorePolicy.Never }
+    wo.excludes = move excludes
+    let w = walk.Walk.new(move wo)
+    let files: Vec<ScannedFile> = []
+    let skipped: Vec<Skipped> = []
+    let extra: Vec<str> = []
+    let errors: Vec<str> = []
+    let total: u64 = 0
+    while w.next() is .Some(e) {
+        if !(e.kind is std.sys.FileKind.File) { continue }
+        let rel = e.rel.to_str_lossy()
+        if ix_excluded_file(ix_base_name(rel)) { continue }
+        total += 1
+        let .Some(lang) = bloodgraph.lang_for_path(rel) else {
+            if rel.ends_with(".json") { extra.push(rel.clone()) }
+            continue
+        }
+        let full = e.path.to_str_lossy()
+        let st = std.sys.Fs.stat(full) catch {
+            err => {
+                errors.push("$rel: ${std.text.show(err)}")
+                continue
+            }
+        }
+        if st.len > opts.max_file_bytes {
+            skipped.push(Skipped { path: rel.clone(), reason: "too large (${st.len} > ${opts.max_file_bytes} bytes)" })
+            continue
+        }
+        let bytes = std.sys.Fs.read(full) catch {
+            err => {
+                errors.push("$rel: ${std.text.show(err)}")
+                continue
+            }
+        }
+        if ix_looks_binary(bytes) {
+            skipped.push(Skipped { path: rel.clone(), reason: "binary (NUL byte)" })
+            continue
+        }
+        files.push(ScannedFile { path: rel.clone(), lang, size: st.len, mtime_ns: st.modified.ns })
+    }
+    for err in w.all_errors() { errors.push(err.clone()) }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    skipped.sort_by { a, b => a.path.cmp(b.path) }
+    extra.sort()
+    ScanResult { root: root.clone(), files, skipped, total_files: total, extra_files: extra, errors }
+}
+
+/// Whether `path` is a plain repository-relative path: not empty, not absolute, no backslash,
+/// and no `.`/`..`/empty segment, so joining it to the root cannot escape the root by text.
+priv fn ix_safe_rel(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+/// Reads the UTF-8 text of `path` under `root`. Fails `Malformed` for a path that is absolute
+/// or contains `..` (a symlink inside the repository can still point elsewhere; `scan` never
+/// returns symlinks).
+pub fn read_source(root: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !ix_safe_rel(path) { fail std.Malformed { at: 0 } }
+    std.sys.Fs.read_text(std.path.join(root, path))?
+}
+
+/// FNV-1a 64-bit hash of the UTF-8 bytes of `text` as 16 lowercase hex digits. Used only to
+/// detect changed content between runs; it is not collision resistant and not for security.
+pub fn fingerprint(text: str) -> str {
+    let s = ""
+    std.text.push_hex_u64(mut s, std.hash.fnv1a(text), 16)
+    s
+}
+
+/// How a file differs between two index runs.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Added, Modified, Deleted, Renamed, Unchanged }
+
+/// What the index remembers about one file between runs.
+@derive(Eq, Show, sql.Row)
+pub struct FileRecord {
+    pub path: str
+    /// `bloodgraph.Lang.label()` of the file.
+    pub lang: str
+    pub size: u64
+    pub mtime_ns: i64
+    /// `fingerprint` of the file text.
+    pub hash: str
+}
+
+/// One entry of `diff_records`. `old_path` is set only for `Renamed`.
+@derive(Eq, Show)
+pub struct FileChange {
+    pub kind: ChangeKind
+    pub path: str
+    pub old_path: str = ""
+}
+
+/// Compares two record sets by path: `Modified` when the hash differs, `Unchanged` otherwise;
+/// a `Deleted` and an `Added` record with the same hash become one `Renamed` (deleted paths are
+/// paired in path order with the first unpaired added path). Sorted by (new) path.
+pub fn diff_records(old: Vec<FileRecord>, new: Vec<FileRecord>) -> Vec<FileChange> {
+    let old_hash: Map<str, str> = Map.new()
+    for r in old { old_hash.insert(r.path.clone(), r.hash.clone()) }
+    let new_hash: Map<str, str> = Map.new()
+    for r in new { new_hash.insert(r.path.clone(), r.hash.clone()) }
+    let out: Vec<FileChange> = []
+    let added: Vec<FileRecord> = []
+    for r in new {
+        if old_hash.lookup(r.path) is .Some(h) {
+            let kind = if h == r.hash { ChangeKind.Unchanged } else { ChangeKind.Modified }
+            out.push(FileChange { kind, path: r.path.clone() })
+        } else {
+            added.push(r.clone())
+        }
+    }
+    // Added records grouped by hash (path order inside a group); `next` points at the first
+    // unpaired record of each group, so pairing is O(n log n) rather than deleted x added.
+    added.sort_by { a, b => if a.hash == b.hash { a.path.cmp(b.path) } else { a.hash.cmp(b.hash) } }
+    let next: Map<str, u64> = Map.new()
+    for i in 0..added.len() {
+        if !next.contains(added[i].hash) { next.insert(added[i].hash.clone(), i) }
+    }
+    let deleted: Vec<FileRecord> = [r.clone() for r in old if !new_hash.contains(r.path)]
+    deleted.sort_by { a, b => a.path.cmp(b.path) }
+    let paired: Vec<bool> = Vec.filled(added.len(), false)
+    for d in deleted {
+        let p = next.lookup(d.hash) ?? added.len()
+        if p < added.len() && added[p].hash == d.hash {
+            paired[p] = true
+            next.insert(d.hash.clone(), p + 1)
+            out.push(FileChange { kind: .Renamed, path: added[p].path.clone(), old_path: d.path.clone() })
+        } else {
+            out.push(FileChange { kind: .Deleted, path: d.path.clone() })
+        }
+    }
+    for i in 0..added.len() {
+        if !paired[i] { out.push(FileChange { kind: .Added, path: added[i].path.clone() }) }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}

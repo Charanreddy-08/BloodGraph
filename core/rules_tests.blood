@@ -1,0 +1,483 @@
+namespace bloodgraph
+
+priv fn ru_t_file(mut g: Graph, p: str) -> u64 { g.add_node(.File, "file:$p", p, p) }
+
+priv fn ru_t_dep(mut g: Graph, a: u64, b: u64, line: u32, type_only: bool) {
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Imports, loc: Loc { line, col: 1u32 }, detail: "./$b", type_only })
+}
+
+/// Mirrors examples/sample-typescript-app. Ids: 0 orderController, 1 userController,
+/// 2 orderService, 3 paymentService, 4 inventoryService, 5 userService, 6 database/repository,
+/// 7 database/index, 8 shared/money, 9 shared/errors, 10 shared/logger, 11 ext express,
+/// 12 unresolved ../../config/flags.
+priv fn ru_t_sample() -> Graph {
+    let g = Graph.new()
+    let oc = ru_t_file(mut g, "src/controllers/orderController.ts")
+    let uc = ru_t_file(mut g, "src/controllers/userController.ts")
+    let os = ru_t_file(mut g, "src/services/orders/orderService.ts")
+    let ps = ru_t_file(mut g, "src/services/payments/paymentService.ts")
+    let inv = ru_t_file(mut g, "src/services/inventory/inventoryService.ts")
+    let us = ru_t_file(mut g, "src/services/users/userService.ts")
+    let repo = ru_t_file(mut g, "src/database/repository.ts")
+    let dbi = ru_t_file(mut g, "src/database/index.ts")
+    let money = ru_t_file(mut g, "src/shared/money.ts")
+    let errors = ru_t_file(mut g, "src/shared/errors.ts")
+    let logger = ru_t_file(mut g, "src/shared/logger.ts")
+    let express = g.add_node(.External, "ext:express", "express", "")
+    let flags = g.add_node(.Unresolved, "unresolved:src/services/payments/paymentService.ts|../../config/flags", "../../config/flags", "")
+    let _ = g.add_edge(Edge { from: oc, to: express, kind: .Imports, status: .External, loc: Loc { line: 1u32, col: 1u32 }, detail: "express", type_only: true })
+    ru_t_dep(mut g, oc, os, 2u32, false)
+    ru_t_dep(mut g, oc, repo, 4u32, false)
+    ru_t_dep(mut g, oc, money, 5u32, false)
+    ru_t_dep(mut g, uc, us, 2u32, false)
+    ru_t_dep(mut g, uc, errors, 3u32, false)
+    ru_t_dep(mut g, inv, repo, 1u32, false)
+    ru_t_dep(mut g, inv, os, 2u32, true)
+    ru_t_dep(mut g, os, dbi, 1u32, false)
+    ru_t_dep(mut g, os, ps, 2u32, false)
+    ru_t_dep(mut g, os, inv, 3u32, false)
+    ru_t_dep(mut g, os, money, 4u32, false)
+    ru_t_dep(mut g, os, logger, 5u32, false)
+    ru_t_dep(mut g, ps, money, 1u32, false)
+    ru_t_dep(mut g, ps, errors, 2u32, false)
+    ru_t_dep(mut g, ps, os, 4u32, false)
+    let _ = g.add_edge(Edge { from: ps, to: flags, kind: .Imports, status: .Unresolved, loc: Loc { line: 5u32, col: 1u32 }, detail: "../../config/flags" })
+    ru_t_dep(mut g, us, dbi, 1u32, false)
+    ru_t_dep(mut g, us, logger, 2u32, false)
+    let _ = g.add_edge(Edge { from: dbi, to: repo, kind: .Exports, loc: Loc { line: 1u32, col: 1u32 }, detail: "./repository" })
+    g
+}
+
+priv const RU_T_SAMPLE_YAML: str = """
+# Architecture rules checked by `bloodgraph validate`.
+rules:
+  - name: Controllers must not access database directly
+    severity: error
+    from: "src/controllers/**"
+    forbidden:
+      - "src/database/**"
+
+  - name: Shared utilities stay independent
+    severity: error
+    from: "src/shared/**"
+    forbidden:
+      - "src/services/**"
+      - "src/controllers/**"
+
+  - name: No circular dependencies
+    severity: warning
+    circular_dependencies: false
+
+  - name: Keep dependency chains short
+    severity: warning
+    max_depth: 8
+
+  - name: Limit coupling
+    severity: warning
+    max_fan_out: 10
+"""
+
+/// Error line for `text`, or 0 when it parses.
+priv fn ru_t_err_line(text: str) -> u64 {
+    try { let _ = parse_rules(text)?; 0 } catch { RuleError { line, .. } => line }
+}
+
+priv fn ru_t_err_msg(text: str) -> str {
+    try { let _ = parse_rules(text)?; "" } catch { RuleError { msg, .. } => msg }
+}
+
+// ---- glob ----
+
+test "rules: glob directory patterns" {
+    assert glob_match("src/controllers/**", "src/controllers/a.ts")
+    assert glob_match("src/controllers/**", "src/controllers/x/y.ts")
+    assert !glob_match("src/controllers/**", "src/controllersX/a.ts")
+    assert glob_match("src/db", "src/db/x.ts")
+    assert glob_match("src/db", "src/db")
+    assert !glob_match("src/db", "src/dbx.ts")
+    assert !glob_match("src/db", "lib/src/db/x.ts")
+    assert glob_match("src/db/", "src/db/x.ts")
+    assert glob_match("./src/db", "src/db/x.ts")
+}
+
+test "rules: glob wildcards" {
+    assert glob_match("**", "a/b/c.ts")
+    assert glob_match("**/*.ts", "a.ts")
+    assert glob_match("**/*.ts", "a/b/c.ts")
+    assert !glob_match("**/*.ts", "a/b/c.tsx")
+    assert glob_match("src/**/index.ts", "src/index.ts")
+    assert glob_match("src/**/index.ts", "src/a/b/index.ts")
+    assert !glob_match("src/**/index.ts", "src/a/b/index.tsx")
+    assert glob_match("src/*", "src/a.ts")
+    assert !glob_match("src/*", "src/a/b.ts")
+    assert glob_match("src/*.ts", "src/a.ts")
+    assert !glob_match("src/*.ts", "src/a.js")
+    assert glob_match("src/?.ts", "src/a.ts")
+    assert !glob_match("src/?.ts", "src/ab.ts")
+    assert glob_match("src/?.ts", "src/é.ts")
+    assert glob_match("a/**/b/**/c", "a/b/c")
+    assert glob_match("a/**/b/**/c", "a/x/b/y/z/c")
+    assert !glob_match("a/**/b/**/c", "a/x/c")
+    assert glob_match("src/**", "src")
+    assert !glob_match("", "src/a.ts")
+    assert !glob_match("/", "src/a.ts")
+    assert glob_match("*a*b*", "xxaxxbxx")
+}
+
+test "rules: glob stays fast on adversarial input" {
+    let path = "a"
+    for _ in 0..40 { path.push("/a") }
+    assert !glob_match("**/a/**/a/**/a/**/a/**/a/**/b", path)
+    let seg = ""
+    for _ in 0..200 { seg.push("a") }
+    assert !glob_match("*a*a*a*a*a*a*a*a*b", seg)
+    assert glob_match("*a*a*a*a*a*a*a*a*", seg)
+}
+
+/// Exponential reference matcher used to check `glob_match` on small inputs.
+priv fn ru_t_ref_seg(p: Vec<u32>, i: u64, s: Vec<u32>, j: u64) -> bool {
+    if i == p.len() { return j == s.len() }
+    if p[i] == 42u32 { return ru_t_ref_seg(p, i + 1, s, j) || (j < s.len() && ru_t_ref_seg(p, i, s, j + 1)) }
+    if j == s.len() { return false }
+    (p[i] == 63u32 || p[i] == s[j]) && ru_t_ref_seg(p, i + 1, s, j + 1)
+}
+
+priv fn ru_t_ref_segs(p: Vec<str>, i: u64, s: Vec<str>, j: u64) -> bool {
+    if i == p.len() { return j == s.len() }
+    if p[i] == "**" { return ru_t_ref_segs(p, i + 1, s, j) || (j < s.len() && ru_t_ref_segs(p, i, s, j + 1)) }
+    if j == s.len() { return false }
+    ru_t_ref_seg(ru_chars(p[i]), 0, ru_chars(s[j]), 0) && ru_t_ref_segs(p, i + 1, s, j + 1)
+}
+
+priv fn ru_t_ref(pattern: str, path: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return path == pattern || path.starts_with("$pattern/") }
+    ru_t_ref_segs(pattern.split("/"), 0, path.split("/"), 0)
+}
+
+priv fn ru_t_lcg(x: u64) -> u64 { x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
+
+test "rules: glob agrees with a reference matcher" (seed: u64) {
+    let pat_parts: Vec<str> = ["a", "b", "*", "?", "**", "a*", "*b", "?a", "ab"]
+    let path_parts: Vec<str> = ["a", "b", "ab", "ba", "aa", "bab"]
+    let x = ru_t_lcg(seed + 1)
+    for _ in 0..300 {
+        x = ru_t_lcg(x)
+        let pn = 1 + (x >> 33) % 4
+        let pat = ""
+        for k in 0..pn {
+            x = ru_t_lcg(x)
+            if k > 0 { pat.push("/") }
+            pat.push(pat_parts[(x >> 33) % pat_parts.len()])
+        }
+        x = ru_t_lcg(x)
+        let sn = 1 + (x >> 33) % 4
+        let path = ""
+        for k in 0..sn {
+            x = ru_t_lcg(x)
+            if k > 0 { path.push("/") }
+            path.push(path_parts[(x >> 33) % path_parts.len()])
+        }
+        assert glob_match(pat, path) == ru_t_ref(pat, path)
+    }
+}
+
+// ---- parse_rules ----
+
+test "rules: severity labels" {
+    assert Severity.Error.label() == "error"
+    assert Severity.Warning.label() == "warning"
+    assert Severity.Info.label() == "info"
+}
+
+test "rules: parse the sample rules file" {
+    let rs = parse_rules(RU_T_SAMPLE_YAML)?
+    assert rs.len() == 5
+    assert rs[0] == Rule { name: "Controllers must not access database directly", from: ["src/controllers/**"], forbidden: ["src/database/**"] }
+    assert rs[1].forbidden == ["src/services/**", "src/controllers/**"]
+    assert rs[1].severity == .Error
+    assert rs[2] == Rule { name: "No circular dependencies", severity: .Warning, circular_dependencies: .Some(false) }
+    assert rs[3].max_depth == .Some(8)
+    assert rs[3].from.is_empty()
+    assert rs[4].max_fan_out == .Some(10)
+    assert rs[4].include_type_only
+}
+
+test "rules: parse every key and both list forms" {
+    let text = "rules:\n- name: \"All\"\n  severity: info\n  from: [src/a/**, src/b/**]\n  forbidden: src/c\n  allowed:\n    - src/d/**\n  circular_dependencies: true\n  max_depth: 3\n  max_fan_out: 4\n  max_fan_in: 5\n  include_type_only: false\n"
+    let rs = parse_rules(text)?
+    assert rs == [Rule { name: "All", severity: .Info, from: ["src/a/**", "src/b/**"], forbidden: ["src/c"], allowed: ["src/d/**"], circular_dependencies: .Some(true), max_depth: .Some(3), max_fan_out: .Some(4), max_fan_in: .Some(5), include_type_only: false }]
+}
+
+test "rules: empty documents give no rules" {
+    assert parse_rules("")?.is_empty()
+    assert parse_rules("# just a comment\n")?.is_empty()
+    assert parse_rules("rules:\n")?.is_empty()
+    assert parse_rules("rules: []\n")?.is_empty()
+}
+
+test "rules: unknown keys are reported with their line" {
+    let text = "rules:\n  - name: a\n    max_depth: 2\n  - name: b\n    forbiden: [x]\n"
+    assert ru_t_err_line(text) == 5
+    assert ru_t_err_msg(text).contains("unknown key 'forbiden'")
+    assert ru_t_err_line("rules: []\nextra: 1\n") == 2
+    assert ru_t_err_msg("rules: []\nextra: 1\n").contains("unknown top-level key 'extra'")
+}
+
+test "rules: missing name and missing checks" {
+    let text = "rules:\n  - name: a\n    max_depth: 2\n\n  - severity: error\n    max_depth: 2\n"
+    assert ru_t_err_line(text) == 5
+    assert ru_t_err_msg(text).contains("has no 'name'")
+    let none = "rules:\n  - name: lonely\n    severity: info\n"
+    assert ru_t_err_line(none) == 2
+    assert ru_t_err_msg(none).contains("no checks")
+    assert ru_t_err_msg("rules:\n  - name: \"\"\n    max_depth: 1\n").contains("non-empty string")
+}
+
+test "rules: wrong value types" {
+    assert ru_t_err_line("rules:\n  - name: a\n    severity: fatal\n    max_depth: 1\n") == 3
+    assert ru_t_err_msg("rules:\n  - name: a\n    severity: fatal\n    max_depth: 1\n").contains("error, warning or info")
+    assert ru_t_err_line("rules:\n  - name: a\n    max_depth: -1\n") == 3
+    assert ru_t_err_msg("rules:\n  - name: a\n    max_depth: deep\n").contains("non-negative integer")
+    assert ru_t_err_line("rules:\n  - name: a\n    max_depth: 1\n    circular_dependencies: maybe\n") == 4
+    assert ru_t_err_msg("rules:\n  - name: a\n    include_type_only: 3\n    max_depth: 1\n").contains("true or false")
+    assert ru_t_err_line("rules:\n  - name: a\n    forbidden:\n      x: y\n") == 3
+    assert ru_t_err_msg("rules:\n  - name: a\n    forbidden: []\n").contains("empty list")
+    assert ru_t_err_msg("rules:\n  - name: a\n    forbidden: [[x]]\n").contains("path glob")
+    assert ru_t_err_msg("rules:\n  - name: a\n    from:\n    forbidden: [x]\n").contains("path glob")
+}
+
+test "rules: structural errors" {
+    assert ru_t_err_msg("rules: 3\n").contains("must be a list")
+    assert ru_t_err_msg("- a\n- b\n").contains("top-level 'rules:'")
+    assert ru_t_err_msg("rules:\n  - just a string\n").contains("must be a mapping")
+    assert ru_t_err_line("rules:\n  - name: a\n    max_depth: 1\n  - 7\n") == 4
+    assert ru_t_err_msg("other: 1\n").contains("unknown top-level key")
+}
+
+test "rules: yaml errors carry the parser line" {
+    assert ru_t_err_line("rules:\n  - name: a\n    forbidden: [x\n") > 0
+    assert ru_t_err_msg("rules:\n  - name: a\n    forbidden: [x\n").starts_with("invalid YAML")
+    let dup = "rules:\n  - name: a\n    max_depth: 1\n    max_depth: 2\n"
+    assert ru_t_err_line(dup) == 4
+}
+
+// ---- validate ----
+
+test "rules: sample rules find the controller to database import and the cycle" {
+    let g = ru_t_sample()
+    let vs = validate(g, parse_rules(RU_T_SAMPLE_YAML)?)
+    assert vs.len() == 2
+    assert vs[0].rule == "Controllers must not access database directly"
+    assert vs[0].severity == .Error
+    assert vs[0].from == 0 && vs[0].to == 6
+    assert vs[0].loc == Loc { line: 4u32, col: 1u32 }
+    assert vs[0].path == [0, 6]
+    assert vs[0].detail == "src/controllers/orderController.ts imports src/database/repository.ts"
+    assert vs[1].rule == "No circular dependencies"
+    assert vs[1].severity == .Warning
+    assert vs[1].from == 2 && vs[1].to == 2
+    assert vs[1].path.len() >= 3
+    assert vs[1].path[0] == 2 && vs[1].path[vs[1].path.len() - 1] == 2
+    assert vs[1].detail.starts_with("dependency cycle: src/services/orders/orderService.ts -> ")
+}
+
+test "rules: type-only imports can be excluded from cycles" {
+    let g = ru_t_sample()
+    let with_types = validate(g, [Rule { name: "c", circular_dependencies: .Some(false) }])
+    assert with_types.len() == 1
+    assert with_types[0].path[0] == 2
+    // The inventory service is only in the cycle through its type-only import.
+    let inv: Vec<str> = ["src/services/inventory/**"]
+    assert validate(g, [Rule { name: "c", from: inv.clone(), circular_dependencies: .Some(false) }]).len() == 1
+    assert validate(g, [Rule { name: "c", from: inv, circular_dependencies: .Some(false), include_type_only: false }]).is_empty()
+    let runtime = validate(g, [Rule { name: "c", circular_dependencies: .Some(false), include_type_only: false }])
+    assert runtime.len() == 1
+    assert runtime[0].path == [2, 3, 2]
+    assert runtime[0].loc == Loc { line: 2u32, col: 1u32 }
+    assert runtime[0].detail == "dependency cycle: src/services/orders/orderService.ts -> src/services/payments/paymentService.ts -> src/services/orders/orderService.ts"
+    assert validate(g, [Rule { name: "c", circular_dependencies: .Some(true) }]).is_empty()
+}
+
+test "rules: type-only imports can be excluded from forbidden checks" {
+    let g = ru_t_sample()
+    let r = Rule { name: "inv", from: ["src/services/inventory/**"], forbidden: ["src/services/orders"] }
+    let vs = validate(g, [r.clone()])
+    assert vs.len() == 1 && vs[0].loc == Loc { line: 2u32, col: 1u32 }
+    assert validate(g, [Rule { include_type_only: false, ..r }]).is_empty()
+}
+
+test "rules: allowed lists" {
+    let g = ru_t_sample()
+    let vs = validate(g, [Rule { name: "layers", from: ["src/controllers/**"], allowed: ["src/services/**", "src/shared/**"] }])
+    assert vs.len() == 1
+    assert vs[0].from == 0 && vs[0].to == 6 && vs[0].loc.line == 4u32
+    assert vs[0].detail.contains("not allowed")
+    let open = validate(g, [Rule { name: "open", from: ["src/controllers/**"], allowed: ["src/**"] }])
+    assert open.is_empty()
+    // Empty `from`: every file may only import shared code.
+    let strict = validate(g, [Rule { name: "s", allowed: ["src/shared/**"] }])
+    assert strict.len() == 11
+}
+
+test "rules: fan thresholds" {
+    let g = ru_t_sample()
+    let out = validate(g, [Rule { name: "out", max_fan_out: .Some(4) }])
+    assert out.len() == 1 && out[0].from == 2
+    assert out[0].detail == "src/services/orders/orderService.ts imports 5 files (max 4)"
+    let inn = validate(g, [Rule { name: "in", severity: .Info, max_fan_in: .Some(2) }])
+    assert [v.from for v in inn] == [6u64, 2u64, 8u64]
+    assert inn[0].severity == .Info
+    assert validate(g, [Rule { name: "out", max_fan_out: .Some(5) }]).is_empty()
+    let scoped = validate(g, [Rule { name: "in", from: ["src/shared/**"], max_fan_in: .Some(2) }])
+    assert [v.from for v in scoped] == [8u64]
+}
+
+test "rules: depth thresholds on a chain" {
+    let g = Graph.new()
+    let a = ru_t_file(mut g, "a.ts")
+    let b = ru_t_file(mut g, "b.ts")
+    let c = ru_t_file(mut g, "c.ts")
+    let d = ru_t_file(mut g, "d.ts")
+    ru_t_dep(mut g, a, b, 1u32, false)
+    ru_t_dep(mut g, b, c, 1u32, false)
+    ru_t_dep(mut g, c, d, 1u32, false)
+    let vs = validate(g, [Rule { name: "depth", max_depth: .Some(2) }])
+    assert vs.len() == 1 && vs[0].from == a
+    assert vs[0].detail == "a.ts has dependency depth 3 (max 2)"
+    assert validate(g, [Rule { name: "depth", max_depth: .Some(3) }]).is_empty()
+    assert validate(g, [Rule { name: "depth", from: ["b.ts"], max_depth: .Some(1) }])[0].from == b
+}
+
+test "rules: only resolved or ambiguous file edges count" {
+    let g = Graph.new()
+    let a = ru_t_file(mut g, "src/a.ts")
+    let b = ru_t_file(mut g, "src/b.ts")
+    let c = ru_t_file(mut g, "src/c.ts")
+    let f = g.add_node(.Function, "sym:src/b.ts#f", "f", "src/b.ts")
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Imports, status: .Unresolved, detail: "./b" })
+    let _ = g.add_edge(Edge { from: a, to: c, kind: .Imports, status: .Ambiguous, detail: "./c" })
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Calls, detail: "b" })
+    let _ = g.add_edge(Edge { from: a, to: f, kind: .References, detail: "f" })
+    let vs = validate(g, [Rule { name: "none", forbidden: ["**"] }])
+    assert [v.to for v in vs] == [c]
+}
+
+test "rules: no false positives and deterministic order" {
+    let g = ru_t_sample()
+    let rules: Vec<Rule> = [
+        Rule { name: "shared", from: ["src/shared/**"], forbidden: ["src/services/**", "src/controllers/**"] }
+        Rule { name: "users", from: ["src/services/users/**"], forbidden: ["src/services/orders/**"] }
+        Rule { name: "big", max_depth: .Some(8), max_fan_out: .Some(10), max_fan_in: .Some(10) }
+    ]
+    assert validate(g, rules).is_empty()
+    let two: Vec<Rule> = [Rule { name: "z", forbidden: ["src/shared/**"] }, Rule { name: "a", forbidden: ["src/database/repository.ts"] }]
+    let vs = validate(g, two)
+    assert vs == validate(g, two)
+    let names = [v.rule.clone() for v in vs]
+    assert names == ["z", "z", "z", "z", "z", "z", "z", "a", "a", "a"]
+    let froms = [ru_label(g, v.from) for v in vs if v.rule == "z"]
+    for i in 1..froms.len() { assert froms[i - 1] <= froms[i] }
+}
+
+// ---- reports ----
+
+test "rules: violations json decodes" {
+    let g = ru_t_sample()
+    let vs = validate(g, parse_rules(RU_T_SAMPLE_YAML)?)
+    let back = std.json.decode<RuJsonViolations>(violations_json(g, vs))?
+    assert back.format == "bloodgraph-violations/1"
+    assert back.summary.error == 1 && back.summary.warning == 1 && back.summary.info == 0
+    assert back.violations.len() == 2
+    assert back.violations[0].from_path == "src/controllers/orderController.ts"
+    assert back.violations[0].to_path == "src/database/repository.ts"
+    assert back.violations[0].line == 4u32
+    assert back.violations[0].severity == "error"
+    assert back.violations[0].path == ["src/controllers/orderController.ts", "src/database/repository.ts"]
+    assert std.json.decode<RuJsonViolations>(violations_json(g, []))?.violations.is_empty()
+}
+
+test "rules: markdown report" {
+    let g = ru_t_sample()
+    let vs = validate(g, parse_rules(RU_T_SAMPLE_YAML)?)
+    let md = report_violations(g, vs)
+    assert md.contains("2 violation(s): 1 error, 1 warning, 0 info")
+    assert md.contains("| Rule | Severity | Source | Target | Location | Path |")
+    assert md.contains("| Controllers must not access database directly | error | src/controllers/orderController.ts | src/database/repository.ts | src/controllers/orderController.ts:4:1 | src/controllers/orderController.ts -> src/database/repository.ts |")
+    assert md.contains("| No circular dependencies | warning |")
+    assert report_violations(g, []).contains("No rule is violated.")
+    let piped: Vec<Violation> = [Violation { rule: "a|b", severity: .Info, from: 0, to: 0, loc: Loc {}, detail: "", path: [0] }]
+    assert report_violations(g, piped).contains("| a\\|b | info |")
+}
+
+// ---- review: adversarial cases ----
+
+test "rules: cycle paths are rotated to start at the first member" {
+    assert ru_cycle_from([5u64, 2, 9, 5], 2) == [2u64, 9, 5, 2]
+    assert ru_cycle_from([2u64, 9, 2], 2) == [2u64, 9, 2]
+    assert ru_cycle_from([3u64, 3], 3) == [3u64, 3]
+    assert ru_cycle_from([5u64, 9, 5], 2) == [5u64, 9, 5]
+    let empty: Vec<u64> = []
+    assert ru_cycle_from(empty, 1).is_empty()
+}
+
+test "rules: self imports form a one-file cycle" {
+    let g = Graph.new()
+    let a = ru_t_file(mut g, "src/a.ts")
+    let b = ru_t_file(mut g, "src/b.ts")
+    ru_t_dep(mut g, a, a, 7u32, false)
+    ru_t_dep(mut g, a, b, 8u32, false)
+    let vs = validate(g, [Rule { name: "c", circular_dependencies: .Some(false) }])
+    assert vs.len() == 1
+    assert vs[0].path == [a, a] && vs[0].loc.line == 7u32
+    // A self import is never a forbidden edge.
+    assert [v.to for v in validate(g, [Rule { name: "f", forbidden: ["src/**"] }])] == [b]
+}
+
+test "rules: externals and unresolved targets never violate" {
+    let g = ru_t_sample()
+    let vs = validate(g, [Rule { name: "all", forbidden: ["**", "express", "../../config/flags"] }])
+    for v in vs {
+        assert g.nodes[v.to].kind == .File && g.nodes[v.from].kind == .File
+    }
+    assert vs.len() == 18
+}
+
+test "rules: import and re-export of the same file are separate violations" {
+    let g = Graph.new()
+    let a = ru_t_file(mut g, "src/a.ts")
+    let b = ru_t_file(mut g, "src/db/b.ts")
+    ru_t_dep(mut g, a, b, 3u32, false)
+    let _ = g.add_edge(Edge { from: a, to: b, kind: .Exports, loc: Loc { line: 1u32, col: 1u32 }, detail: "./db/b" })
+    let vs = validate(g, [Rule { name: "f", forbidden: ["src/db"] }])
+    assert [v.loc.line for v in vs] == [1u32, 3u32]
+}
+
+test "rules: top-level error lines ignore nested keys" {
+    let text = "rules:\n  - name: a\n    max_depth: 1\nname: oops\n"
+    assert ru_t_err_line(text) == 4
+    let flow = "# header\nrules: [{name: a, bogus: 1}]\n"
+    assert ru_t_err_line(flow) == 2
+    assert ru_t_err_msg(flow).contains("unknown key 'bogus'")
+}
+
+test "rules: glob odd inputs" {
+    assert glob_match("**/a", "a")
+    assert glob_match("**/a", "x/y/a")
+    assert !glob_match("**/a", "x/ya")
+    assert !glob_match("src/**/*.ts", "src/a/b.js")
+    assert glob_match("src/**/", "src/a/b.js")
+    assert !glob_match("*", "a/b")
+    assert glob_match("*", "a.ts")
+    assert !glob_match("src/db", "")
+    assert !glob_match("src", "srcx")
+    assert glob_match("src/**/**/x", "src/x")
+    assert glob_match("?????", "abcde") && !glob_match("?????", "abcd")
+}
+
+test "rules: report keeps one table row per violation" {
+    let g = ru_t_sample()
+    let bad: Vec<Violation> = [Violation { rule: "multi\nline", severity: .Warning, from: 0, to: 6, loc: Loc { line: 2u32, col: 5u32 }, detail: "", path: [0, 6] }]
+    let md = report_violations(g, bad)
+    assert md.contains("| multi line | warning | src/controllers/orderController.ts | src/database/repository.ts | src/controllers/orderController.ts:2:5 |")
+    assert md.contains("0 error, 1 warning, 0 info")
+}

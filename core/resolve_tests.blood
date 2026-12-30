@@ -1,0 +1,230 @@
+namespace bloodgraph
+
+priv fn rs_t_cfg(paths: Vec<str>) -> ResolverConfig {
+    let s: Set<str> = Set.new()
+    for p in paths { let _ = s.insert(p.clone()) }
+    ResolverConfig.new(s)
+}
+
+priv fn rs_t_res(target: str) -> Resolved { Resolved { status: .Resolved, target: target.clone() } }
+
+test "resolver: package_name" {
+    assert package_name("@scope/pkg/sub") == "@scope/pkg"
+    assert package_name("@scope/pkg") == "@scope/pkg"
+    assert package_name("lodash/fp") == "lodash"
+    assert package_name("lodash") == "lodash"
+    assert package_name("node:fs") == "node:fs"
+    assert package_name("@scope") == "@scope"
+}
+
+test "resolver: normalize_path" {
+    assert normalize_path("./a/b") == .Some("a/b")
+    assert normalize_path("a/./b/../c") == .Some("a/c")
+    assert normalize_path("a/..") == .Some("")
+    assert normalize_path("..") == .None
+    assert normalize_path("a/../../b") == .None
+    assert normalize_path("a//b/") == .Some("a/b")
+}
+
+test "resolver: dir_of and join_path" {
+    assert dir_of("src/a/b.ts") == "src/a"
+    assert dir_of("b.ts") == ""
+    assert join_path("src", "a.ts") == "src/a.ts"
+    assert join_path("", "./a") == "./a"
+    assert join_path("src", "") == "src"
+}
+
+test "resolver: relative extension order" {
+    let cfg = rs_t_cfg(["src/a.js", "src/b.d.ts", "src/c.json", "src/d.mts"])
+    assert resolve(cfg, "src/main.ts", "./a") == rs_t_res("src/a.js")
+    assert resolve(cfg, "src/main.ts", "./b") == rs_t_res("src/b.d.ts")
+    assert resolve(cfg, "src/main.ts", "./c") == rs_t_res("src/c.json")
+    assert resolve(cfg, "src/main.ts", "./c.json") == rs_t_res("src/c.json")
+    assert resolve(cfg, "src/main.ts", "./d") == rs_t_res("src/d.mts")
+}
+
+test "resolver: parent dirs and exact extension" {
+    let cfg = rs_t_cfg(["lib/util.ts", "src/x/y.tsx"])
+    assert resolve(cfg, "src/x/y.tsx", "../../lib/util") == rs_t_res("lib/util.ts")
+    assert resolve(cfg, "src/main.ts", "./x/y.tsx") == rs_t_res("src/x/y.tsx")
+}
+
+test "resolver: directory index" {
+    let cfg = rs_t_cfg(["src/auth/index.ts", "src/ui/index.jsx"])
+    assert resolve(cfg, "src/main.ts", "./auth") == rs_t_res("src/auth/index.ts")
+    assert resolve(cfg, "src/main.ts", "./ui") == rs_t_res("src/ui/index.jsx")
+    // A file beats a directory index with the same base.
+    let both = rs_t_cfg(["src/auth.ts", "src/auth/index.ts"])
+    assert resolve(both, "src/main.ts", "./auth") == rs_t_res("src/auth.ts")
+}
+
+test "resolver: esm js maps to ts" {
+    let cfg = rs_t_cfg(["src/a.ts", "src/b.tsx", "src/c.mts", "src/d.cts"])
+    assert resolve(cfg, "src/main.ts", "./a.js") == rs_t_res("src/a.ts")
+    assert resolve(cfg, "src/main.ts", "./b.jsx") == rs_t_res("src/b.tsx")
+    assert resolve(cfg, "src/main.ts", "./c.mjs") == rs_t_res("src/c.mts")
+    assert resolve(cfg, "src/main.ts", "./d.cjs") == rs_t_res("src/d.cts")
+}
+
+test "resolver: ambiguous same base" {
+    let cfg = rs_t_cfg(["src/a.ts", "src/a.tsx", "src/b.ts", "src/b.js"])
+    let r = resolve(cfg, "src/main.ts", "./a")
+    assert r.status == .Ambiguous
+    assert r.target == "src/a.ts"
+    assert r.candidates == ["src/a.ts", "src/a.tsx"]
+    let s = resolve(cfg, "src/main.ts", "./b")
+    assert s.status == .Ambiguous
+    assert s.candidates == ["src/b.ts", "src/b.js"]
+    // Written .js with both outputs present.
+    let t = resolve(cfg, "src/main.ts", "./b.js")
+    assert t.status == .Ambiguous
+    assert t.target == "src/b.js"
+}
+
+test "resolver: escaping root is unresolved" {
+    let cfg = rs_t_cfg(["a.ts"])
+    assert resolve(cfg, "src/main.ts", "../../a") == Resolved { status: .Unresolved, target: "../../a" }
+}
+
+test "resolver: unresolved never fabricates" {
+    let cfg = rs_t_cfg(["src/a.ts"])
+    let r = resolve(cfg, "src/services/p.ts", "../../config/flags")
+    assert r == Resolved { status: .Unresolved, target: "config/flags" }
+    assert !cfg.files.contains(r.target)
+    assert resolve(cfg, "src/main.ts", "/abs/path") == Resolved { status: .Unresolved, target: "/abs/path" }
+}
+
+test "resolver: alias exact beats wildcard" {
+    let cfg = rs_t_cfg(["src/db/index.ts", "src/shared/db.ts", "src/shared/money.ts"])
+    cfg.aliases = [PathAlias { pattern: "@shared/*", targets: ["src/shared/*"] }, PathAlias { pattern: "@db", targets: ["src/db/index.ts"] }, PathAlias { pattern: "*", targets: ["src/*"] }]
+    assert resolve(cfg, "src/a.ts", "@db") == rs_t_res("src/db/index.ts")
+    assert resolve(cfg, "src/a.ts", "@shared/money") == rs_t_res("src/shared/money.ts")
+    assert resolve(cfg, "src/a.ts", "@shared/db") == rs_t_res("src/shared/db.ts")
+    // The catch-all `*` has the shortest prefix and only wins when nothing longer matches.
+    assert resolve(cfg, "src/a.ts", "db") == rs_t_res("src/db/index.ts")
+}
+
+test "resolver: alias longest prefix and multiple targets" {
+    let cfg = rs_t_cfg(["gen/api/x.ts", "src/app/api/y.ts", "src/app/z.ts"])
+    cfg.aliases = [PathAlias { pattern: "~/*", targets: ["src/app/*"] }, PathAlias { pattern: "~/api/*", targets: ["src/app/api/*", "gen/api/*"] }]
+    assert resolve(cfg, "src/a.ts", "~/api/y") == rs_t_res("src/app/api/y.ts")
+    assert resolve(cfg, "src/a.ts", "~/api/x") == rs_t_res("gen/api/x.ts")
+    assert resolve(cfg, "src/a.ts", "~/z") == rs_t_res("src/app/z.ts")
+    assert resolve(cfg, "src/a.ts", "~/api/none") == Resolved { status: .Unresolved, target: "src/app/api/none" }
+}
+
+test "resolver: alias with suffix" {
+    let cfg = rs_t_cfg(["src/icons/home.svg.ts"])
+    cfg.aliases = [PathAlias { pattern: "icon:*.svg", targets: ["src/icons/*.svg.ts"] }]
+    assert resolve(cfg, "src/a.ts", "icon:home.svg") == rs_t_res("src/icons/home.svg.ts")
+}
+
+test "resolver: base url" {
+    let cfg = rs_t_cfg(["src/lib/math.ts", "src/lib/index.ts"])
+    cfg.base_url = .Some("src")
+    assert resolve(cfg, "src/a.ts", "lib/math") == rs_t_res("src/lib/math.ts")
+    assert resolve(cfg, "src/a.ts", "lib") == rs_t_res("src/lib/index.ts")
+    // Misses fall through to External.
+    assert resolve(cfg, "src/a.ts", "react") == Resolved { status: .External, target: "react" }
+}
+
+test "resolver: workspace packages" {
+    let cfg = rs_t_cfg(["packages/ui/src/index.ts", "packages/ui/src/button.tsx", "packages/core/index.ts", "packages/core/util/fmt.ts"])
+    cfg.packages = [WorkspacePackage { name: "@acme/ui", dir: "packages/ui", entry: "packages/ui/src/index.ts" }, WorkspacePackage { name: "core", dir: "packages/core" }]
+    assert resolve(cfg, "apps/web/a.ts", "@acme/ui") == rs_t_res("packages/ui/src/index.ts")
+    assert resolve(cfg, "apps/web/a.ts", "@acme/ui/src/button") == rs_t_res("packages/ui/src/button.tsx")
+    assert resolve(cfg, "apps/web/a.ts", "core") == rs_t_res("packages/core/index.ts")
+    assert resolve(cfg, "apps/web/a.ts", "core/util/fmt") == rs_t_res("packages/core/util/fmt.ts")
+    assert resolve(cfg, "apps/web/a.ts", "core/missing") == Resolved { status: .Unresolved, target: "packages/core/missing" }
+    assert resolve(cfg, "apps/web/a.ts", "core-extra") == Resolved { status: .External, target: "core-extra" }
+}
+
+test "resolver: externals" {
+    let cfg = rs_t_cfg(["src/a.ts"])
+    assert resolve(cfg, "src/a.ts", "express") == Resolved { status: .External, target: "express" }
+    assert resolve(cfg, "src/a.ts", "@types/node/fs") == Resolved { status: .External, target: "@types/node" }
+    assert resolve(cfg, "src/a.ts", "lodash/fp") == Resolved { status: .External, target: "lodash" }
+    assert resolve(cfg, "src/a.ts", "fs") == Resolved { status: .External, target: "fs" }
+    assert resolve(cfg, "src/a.ts", "fs/promises") == Resolved { status: .External, target: "fs/promises" }
+    assert resolve(cfg, "src/a.ts", "node:path") == Resolved { status: .External, target: "node:path" }
+    assert resolve(cfg, "src/a.ts", "bun:test") == Resolved { status: .External, target: "bun:test" }
+    assert resolve(cfg, "src/a.ts", "https://esm.sh/x") == Resolved { status: .External, target: "https://esm.sh/x" }
+    assert resolve(cfg, "src/a.ts", "npm:chalk@5") == Resolved { status: .External, target: "npm:chalk@5" }
+    assert resolve(cfg, "src/a.ts", "jsr:@std/path") == Resolved { status: .External, target: "jsr:@std/path" }
+}
+
+@overflow(wrap)
+priv fn rs_t_next(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "resolver: random relative specs never resolve outside files" (seed: u64) {
+    let names: Vec<str> = ["a", "b", "index", "c.d", "x"]
+    let dirs: Vec<str> = ["", "src", "src/a", "lib", "src/a/b"]
+    let exts: Vec<str> = [".ts", ".tsx", ".js", ".d.ts", ".json", ".mjs", ""]
+    let st: u64 = rs_t_next(seed + 1)
+    let paths: Vec<str> = []
+    for _ in 0..12 {
+        st = rs_t_next(st)
+        let d = dirs[(st >> 33) % dirs.len()]
+        st = rs_t_next(st)
+        let n = names[(st >> 33) % names.len()]
+        st = rs_t_next(st)
+        let e = exts[(st >> 33) % exts.len()]
+        paths.push(join_path(d, "$n$e"))
+    }
+    let cfg = rs_t_cfg(paths)
+    let preds: Vec<str> = ["./", "../", "./a/", "../../", "./b/../"]
+    for _ in 0..40 {
+        st = rs_t_next(st)
+        let from = join_path(dirs[(st >> 33) % dirs.len()], "f.ts")
+        st = rs_t_next(st)
+        let p = preds[(st >> 33) % preds.len()]
+        st = rs_t_next(st)
+        let n = names[(st >> 33) % names.len()]
+        st = rs_t_next(st)
+        let e = exts[(st >> 33) % exts.len()]
+        let r = resolve(cfg, from, "$p$n$e")
+        if r.status == .Resolved || r.status == .Ambiguous {
+            assert cfg.files.contains(r.target)
+            for c in r.candidates { assert cfg.files.contains(c) }
+        } else {
+            assert r.status == .Unresolved
+        }
+    }
+}
+
+test "resolver: alias without usable targets falls back to spec" {
+    let cfg = rs_t_cfg(["src/a.ts"])
+    cfg.aliases = [PathAlias { pattern: "@none/*" }, PathAlias { pattern: "@up/*", targets: ["../../out/*"] }]
+    assert resolve(cfg, "src/a.ts", "@none/x") == Resolved { status: .Unresolved, target: "@none/x" }
+    assert resolve(cfg, "src/a.ts", "@up/x") == Resolved { status: .Unresolved, target: "@up/x" }
+}
+
+test "resolver: dot specs resolve to directory index" {
+    let cfg = rs_t_cfg(["src/index.ts", "index.js"])
+    assert resolve(cfg, "src/a/b.ts", "..") == rs_t_res("src/index.ts")
+    assert resolve(cfg, "src/x.ts", ".") == rs_t_res("src/index.ts")
+    assert resolve(cfg, "src/x.ts", "./") == rs_t_res("src/index.ts")
+    assert resolve(cfg, "src/x.ts", "../") == rs_t_res("index.js")
+    assert resolve(cfg, "x.ts", "..") == Resolved { status: .Unresolved, target: ".." }
+}
+
+test "resolver: builtins and schemes beat catch-all alias" {
+    let cfg = rs_t_cfg(["src/fs.ts", "src/lib.ts"])
+    cfg.aliases = [PathAlias { pattern: "*", targets: ["src/*"] }]
+    assert resolve(cfg, "src/a.ts", "fs") == Resolved { status: .External, target: "fs" }
+    assert resolve(cfg, "src/a.ts", "node:fs") == Resolved { status: .External, target: "node:fs" }
+    assert resolve(cfg, "src/a.ts", "lib") == rs_t_res("src/lib.ts")
+    // An alias hit that misses stops resolution (no External fallback).
+    assert resolve(cfg, "src/a.ts", "react") == Resolved { status: .Unresolved, target: "src/react" }
+}
+
+test "resolver: declaration sibling is ambiguous and odd specs do not trap" {
+    let cfg = rs_t_cfg(["a.ts", "a.d.ts"])
+    let r = resolve(cfg, "m.ts", "./a")
+    assert r.status == .Ambiguous && r.target == "a.ts" && r.candidates == ["a.ts", "a.d.ts"]
+    assert resolve(cfg, "m.ts", "").status == .External
+    assert resolve(cfg, "", "./a").status == .Ambiguous
+    assert resolve(cfg, "m.ts", "@").target == "@"
+}

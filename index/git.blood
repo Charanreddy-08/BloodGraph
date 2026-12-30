@@ -1,0 +1,279 @@
+/// Git CLI integration: working-tree status and ref-to-ref diffs, parsed from the NUL-separated
+/// machine formats. Git runs only as the program `git` with one argv entry per argument (never a
+/// shell), with `--no-optional-locks` so it does not write into the analyzed repository, and with
+/// `core.fsmonitor` disabled so repository config cannot make it run a hook program.
+/// Limitation: a repository whose own `.git/config` defines a `filter.<name>.clean` driver (and
+/// `.gitattributes` selecting it) can still make `git status` / work-tree `git diff` run that
+/// program; plain clones never carry `.git/config`, but unpacked archives can.
+namespace bloodgraph.index
+
+/// Kind of change Git reports for one path.
+@derive(Copy, Eq, Show)
+pub enum GitChange { Modified, Added, Deleted, Renamed, Copied, Untracked, TypeChanged, Unmerged, Ignored }
+
+/// One changed path. Paths are relative to the repository top level (see `relative_to_scan`).
+@derive(Eq, Show)
+pub struct GitEntry {
+    pub path: str
+    /// Source path of a rename or copy, empty otherwise.
+    pub old_path: str = ""
+    /// Status: the index differs from `HEAD`. Always false for `git_diff` entries.
+    pub staged: bool = false
+    /// Status: the working tree differs from the index (also set for untracked and unmerged).
+    /// Always false for `git_diff` entries.
+    pub unstaged: bool = false
+    pub change: GitChange
+    /// Raw status code: porcelain `XY` (e.g. `" M"`, `"R "`, `"??"`) or name-status token
+    /// (e.g. `"M"`, `"R100"`).
+    pub xy: str
+}
+
+/// Repository state for a scanned root. `is_repo == false` means not a work tree or no usable
+/// `git`; `error` then says why.
+@derive(Eq, Show)
+pub struct GitInfo {
+    pub is_repo: bool
+    /// Current branch, `"HEAD"` when detached, empty before the first commit.
+    pub branch: str
+    /// Full commit id of `HEAD`, empty before the first commit.
+    pub head: str
+    /// The scanned root relative to the repository top level, `""` or ending in `/`.
+    pub prefix: str
+    pub entries: Vec<GitEntry>
+    pub error: str
+}
+
+/// A Git invocation failed or a ref was rejected.
+@derive(Eq, Show)
+pub struct GitError {
+    pub msg: str
+}
+
+/// Git commands are killed after this long so a wedged repository cannot hang indexing.
+const IX_GIT_TIMEOUT_NS: u64 = 120000000000u64
+
+/// Runs `git --no-optional-locks -c core.fsmonitor=false -C root <args>`; never through a shell.
+priv fn ix_git(root: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, root)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, IX_GIT_TIMEOUT_NS)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn ix_git_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0u8 && !out.timed_out
+        _ => false
+    }
+}
+
+/// `text` without one trailing `"\n"` (and `"\r"`): keeps spaces that are part of a path.
+priv fn ix_chomp(text: str) -> str {
+    let t = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if t.ends_with("\r") { t[0..t.len() - 1].clone() } else { t }
+}
+
+/// Stdout of a successful git command, or `.None`.
+priv fn ix_git_line(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out = (try ix_git(root, args)).ok()
+    let .Some(o) = out else { return .None }
+    if ix_git_ok(o) { .Some(ix_chomp(o.stdout)) } else { .None }
+}
+
+/// Status of the work tree containing `root`: prefix, branch, `HEAD` and every changed,
+/// untracked or unmerged path (`--untracked-files=all`, ignored files not listed). Never fails:
+/// a missing `git`, a non-repository or a failing command gives `is_repo == false` or an `error`.
+/// Paths that are not valid UTF-8 are decoded lossily.
+pub fn git_status(root: str) -> GitInfo needs { std.sys.Process } {
+    let info = GitInfo { is_repo: false, branch: "", head: "", prefix: "", entries: [], error: "" }
+    let probe = ix_git(root, ["rev-parse", "--show-prefix"]) catch {
+        e => {
+            info.error = "cannot run git: ${std.text.show(e)}"
+            return info
+        }
+    }
+    if !ix_git_ok(probe) {
+        info.error = ix_chomp(probe.stderr)
+        if info.error.is_empty() { info.error = "not a git work tree" }
+        return info
+    }
+    info.is_repo = true
+    info.prefix = ix_chomp(probe.stdout)
+    info.branch = ix_git_line(root, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? ""
+    info.head = ix_git_line(root, ["rev-parse", "--verify", "-q", "HEAD"]) ?? ""
+    let st = ix_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]) catch {
+        e => {
+            info.error = "git status failed: ${std.text.show(e)}"
+            return info
+        }
+    }
+    if !ix_git_ok(st) {
+        info.error = ix_chomp(st.stderr)
+        return info
+    }
+    info.entries = parse_porcelain_z(st.stdout)
+    info
+}
+
+/// Whether `r` is acceptable as a revision argument: not empty, not starting with `-` (so it
+/// cannot be read as an option) and free of whitespace and control characters.
+priv fn ix_valid_ref(r: str) -> bool {
+    if r.is_empty() || r.starts_with("-") { return false }
+    for i in 0..r.len() {
+        let b = r.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Paths changed between `base` and `head` (`git diff --name-status -z -M base [head] --`);
+/// `head == ""` compares `base` with the working tree (untracked files are not included).
+/// Fails `GitError` for an invalid ref (see the rules on `ix_valid_ref`) or a failing git.
+pub fn git_diff(root: str, base: str, head: str) -> Vec<GitEntry> needs { std.sys.Process } fails { GitError } {
+    if !ix_valid_ref(base) { fail GitError { msg: "invalid base ref" } }
+    if !head.is_empty() && !ix_valid_ref(head) { fail GitError { msg: "invalid head ref" } }
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--name-status", "-z", "-M", base.clone()]
+    if !head.is_empty() { args.push(head.clone()) }
+    args.push("--")
+    let out = ix_git(root, args) catch {
+        e => fail GitError { msg: "cannot run git: ${std.text.show(e)}" }
+    }
+    if !ix_git_ok(out) { fail GitError { msg: ix_chomp(out.stderr) } }
+    parse_name_status_z(out.stdout)
+}
+
+/// Change kind for one status letter, or `.None` for an unknown or blank letter.
+priv fn ix_change_of(c: u8) -> Option<GitChange> {
+    match c {
+        'M' => .Some(.Modified)
+        'A' => .Some(.Added)
+        'D' => .Some(.Deleted)
+        'R' => .Some(.Renamed)
+        'C' => .Some(.Copied)
+        'T' => .Some(.TypeChanged)
+        'U' => .Some(.Unmerged)
+        _ => .None
+    }
+}
+
+priv fn ix_is_unmerged(xy: str) -> bool {
+    match xy {
+        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => true
+        _ => false
+    }
+}
+
+/// Parses `git status --porcelain=v1 -z`: records `XY path\0`, where a rename or copy (`R`/`C`
+/// in either column) is followed by its source path as the next record. `change` follows the
+/// index column when it is set, else the work-tree column. Malformed records are skipped.
+pub fn parse_porcelain_z(text: str) -> Vec<GitEntry> {
+    let recs = text.split("\0")
+    let out: Vec<GitEntry> = []
+    let i: u64 = 0
+    while i < recs.len() {
+        let r = recs[i].clone()
+        i += 1
+        if r.len() < 4 || r.byte(2) != ' ' { continue }
+        let x = r.byte(0)
+        let y = r.byte(1)
+        let xy = r[0..2].clone()
+        let path = r[3..r.len()].clone()
+        if xy == "??" {
+            out.push(GitEntry { path, unstaged: true, change: .Untracked, xy })
+            continue
+        }
+        if xy == "!!" {
+            out.push(GitEntry { path, change: .Ignored, xy })
+            continue
+        }
+        if ix_is_unmerged(xy) {
+            out.push(GitEntry { path, staged: true, unstaged: true, change: .Unmerged, xy })
+            continue
+        }
+        let old_path = if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            let o = if i < recs.len() { recs[i].clone() } else { "" }
+            i += 1
+            o
+        } else { "" }
+        let primary = if x != ' ' { x } else { y }
+        let .Some(change) = ix_change_of(primary) else { continue }
+        out.push(GitEntry { path, old_path, staged: x != ' ', unstaged: y != ' ', change, xy })
+    }
+    out
+}
+
+/// Parses `git diff --name-status -z`: `M\0path\0`, `A`, `D`, `T`, `U`, and `R<score>\0old\0new\0`
+/// / `C<score>\0old\0new\0`. Unknown status letters are skipped with their path.
+pub fn parse_name_status_z(text: str) -> Vec<GitEntry> {
+    let recs = text.split("\0")
+    let out: Vec<GitEntry> = []
+    let i: u64 = 0
+    while i < recs.len() {
+        let code = recs[i].clone()
+        i += 1
+        if code.is_empty() { continue }
+        let c = code.byte(0)
+        if c == 'R' || c == 'C' {
+            if i + 1 >= recs.len() { break }
+            let old_path = recs[i].clone()
+            let path = recs[i + 1].clone()
+            i += 2
+            if old_path.is_empty() || path.is_empty() { continue }
+            let change = if c == 'R' { GitChange.Renamed } else { GitChange.Copied }
+            out.push(GitEntry { path, old_path, change, xy: code })
+            continue
+        }
+        if i >= recs.len() { break }
+        let path = recs[i].clone()
+        i += 1
+        if path.is_empty() { continue }
+        let .Some(change) = ix_change_of(c) else { continue }
+        out.push(GitEntry { path, change, xy: code })
+    }
+    out
+}
+
+/// Re-bases top-level-relative entries onto a scanned subdirectory `prefix` (`"sub/dir/"`, as
+/// `GitInfo.prefix`). Entries outside the prefix are dropped; a rename into the prefix becomes
+/// `Added`, a rename out of it becomes `Deleted` at its old path. `prefix == ""` is a no-op; a
+/// prefix without the trailing `/` is treated as if it had one.
+pub fn relative_to_scan(entries: Vec<GitEntry>, prefix: str) -> Vec<GitEntry> {
+    if prefix.is_empty() { return entries.clone() }
+    let pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+    let out: Vec<GitEntry> = []
+    let n = pre.len()
+    for e in entries {
+        let inside = e.path.starts_with(pre)
+        let old_inside = !e.old_path.is_empty() && e.old_path.starts_with(pre)
+        if inside {
+            let x = e.clone()
+            x.path = e.path[n..e.path.len()].clone()
+            if old_inside {
+                x.old_path = e.old_path[n..e.old_path.len()].clone()
+            } else if !e.old_path.is_empty() {
+                x.old_path = ""
+                if e.change == .Renamed || e.change == .Copied { x.change = .Added }
+            }
+            out.push(x)
+        } else if old_inside && e.change == .Renamed {
+            out.push(GitEntry { path: e.old_path[n..e.old_path.len()].clone(), change: .Deleted, xy: e.xy.clone() })
+        }
+    }
+    out
+}
+
+/// Every path an entry touches (new paths plus rename/copy sources), sorted and unique;
+/// `Ignored` entries are left out.
+pub fn changed_paths(entries: Vec<GitEntry>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for e in entries {
+        if e.change == .Ignored { continue }
+        let _ = seen.insert(e.path.clone())
+        if !e.old_path.is_empty() { let _ = seen.insert(e.old_path.clone()) }
+    }
+    let out: Vec<str> = seen.items_view().to_vec()
+    out.sort()
+    out
+}
